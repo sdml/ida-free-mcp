@@ -7,6 +7,7 @@
 #include <httplib.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <random>
@@ -27,9 +28,9 @@ namespace server {
 // ═══════════════════════════════════════════════════════════════════
 
 static std::string uuid_v4() {
-    static std::random_device rd;
-    static std::mt19937 gen(rd());
-    static std::uniform_int_distribution<int> dist(0, 15);
+    thread_local std::random_device rd;
+    thread_local std::mt19937 gen(rd());
+    std::uniform_int_distribution<int> dist(0, 15);
 
     const char hex[] = "0123456789abcdef";
     std::string uuid = "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx";
@@ -41,60 +42,49 @@ static std::string uuid_v4() {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// URL query parsing
+// HTTP helpers
 // ═══════════════════════════════════════════════════════════════════
 
-static std::string url_decode(const std::string& s) {
-    std::string result;
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '%' && i + 2 < s.size()) {
-            int hi = 0, lo = 0;
-            auto hex_val = [](char c) -> int {
-                if (c >= '0' && c <= '9') return c - '0';
-                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-                return -1;
-            };
-            hi = hex_val(s[i + 1]);
-            lo = hex_val(s[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                result += static_cast<char>((hi << 4) | lo);
-                i += 2;
-                continue;
-            }
-        }
-        if (s[i] == '+') {
-            result += ' ';
-        } else {
-            result += s[i];
+static std::string lowercase(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value;
+}
+
+static bool header_has_media_type(const std::string& header, const std::string& media_type) {
+    std::istringstream values(lowercase(header));
+    std::string value;
+    const std::string expected = lowercase(media_type);
+    while (std::getline(values, value, ',')) {
+        const auto start = value.find_first_not_of(" \t");
+        if (start == std::string::npos) continue;
+        const auto end = value.find_first_of("; \t", start);
+        if (value.substr(start, end == std::string::npos ? end : end - start) == expected) {
+            return true;
         }
     }
-    return result;
+    return false;
 }
 
-static std::unordered_map<std::string, std::string> parse_query(const std::string& query) {
-    std::unordered_map<std::string, std::string> params;
-    std::istringstream iss(query);
-    std::string pair;
-    while (std::getline(iss, pair, '&')) {
-        auto eq = pair.find('=');
-        if (eq != std::string::npos) {
-            params[url_decode(pair.substr(0, eq))] = url_decode(pair.substr(eq + 1));
-        } else if (!pair.empty()) {
-            params[url_decode(pair)] = "";
+static std::set<std::string> request_extensions(const httplib::Request& req) {
+    std::set<std::string> extensions;
+    if (!req.has_param("ext")) return extensions;
+
+    std::istringstream values(req.get_param_value("ext"));
+    std::string value;
+    while (std::getline(values, value, ',')) {
+        const auto start = value.find_first_not_of(" \t");
+        const auto end = value.find_last_not_of(" \t");
+        if (start != std::string::npos) {
+            extensions.insert(value.substr(start, end - start + 1));
         }
     }
-    return params;
+    return extensions;
 }
 
-static std::string extract_query_string(const std::string& path) {
-    auto q = path.find('?');
-    return (q != std::string::npos) ? path.substr(q + 1) : "";
-}
-
-static std::string extract_path(const std::string& full_path) {
-    auto q = full_path.find('?');
-    return (q != std::string::npos) ? full_path.substr(0, q) : full_path;
+static void set_http_error(httplib::Response& res, int status, const std::string& message) {
+    res.status = status;
+    res.set_content(message + "\n", "text/plain; charset=utf-8");
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -117,15 +107,24 @@ bool McpHttpServer::start(const std::string& host, int port, int max_retries) {
     // Try successive ports until one binds successfully.
     // A failed bind_to_port() marks the httplib::Server as decommissioned,
     // so we must create a fresh instance for each attempt.
-    for (int attempt = 0; attempt <= max_retries; ++attempt) {
+    const int attempts = port == 0 ? 1 : max_retries + 1;
+    for (int attempt = 0; attempt < attempts; ++attempt) {
         int try_port = port + attempt;
+        const int requested_port = try_port;
 
         server_ = std::make_unique<httplib::Server>();
         setup_routes();
 
-        if (!server_->bind_to_port(host, try_port)) {
-            if (attempt < max_retries) {
-                LOG_MSG("[MCP] Port %d in use, trying %d...\n", try_port, try_port + 1);
+        if (port == 0) {
+            try_port = server_->bind_to_any_port(host);
+        } else if (!server_->bind_to_port(host, try_port)) {
+            try_port = -1;
+        }
+
+        if (try_port < 0) {
+            if (attempt + 1 < attempts) {
+                LOG_MSG("[MCP] Port %d in use, trying %d...\n",
+                        requested_port, requested_port + 1);
             }
             server_.reset();
             continue;
@@ -160,7 +159,7 @@ bool McpHttpServer::start(const std::string& host, int port, int max_retries) {
 }
 
 void McpHttpServer::stop() {
-    if (!running_.load()) return;
+    if (!running_.load() && !server_ && !server_thread_.joinable()) return;
 
     running_.store(false);
 
@@ -169,6 +168,7 @@ void McpHttpServer::stop() {
         std::lock_guard<std::mutex> lock(sse_mutex_);
         for (auto& [id, conn] : sse_connections_) {
             conn->alive.store(false);
+            conn->wake.notify_all();
         }
         sse_connections_.clear();
     }
@@ -188,92 +188,126 @@ void McpHttpServer::stop() {
 bool McpHttpServer::is_cors_allowed(const std::string& origin) const {
     if (origin.empty()) return false;
 
-    // Parse the origin to get hostname
-    // Origin format: scheme://host[:port]
     auto scheme_end = origin.find("://");
     if (scheme_end == std::string::npos) return false;
 
-    std::string host_part = origin.substr(scheme_end + 3);
-    // Remove port if present
-    auto colon = host_part.find(':');
-    std::string hostname = (colon != std::string::npos)
-                           ? host_part.substr(0, colon)
-                           : host_part;
+    std::string authority = origin.substr(scheme_end + 3);
+    const auto delimiter = authority.find_first_of("/?#");
+    if (delimiter != std::string::npos) authority.resize(delimiter);
+
+    std::string hostname;
+    if (!authority.empty() && authority.front() == '[') {
+        const auto close = authority.find(']');
+        if (close == std::string::npos) return false;
+        hostname = authority.substr(1, close - 1);
+    } else {
+        const auto colon = authority.rfind(':');
+        hostname = colon == std::string::npos ? authority : authority.substr(0, colon);
+    }
+    hostname = lowercase(hostname);
 
     return hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1";
 }
 
-std::set<std::string> McpHttpServer::parse_extensions(const std::string& query_string) {
-    std::set<std::string> exts;
-    auto params = parse_query(query_string);
-    auto it = params.find("ext");
-    if (it != params.end() && !it->second.empty()) {
-        std::istringstream iss(it->second);
-        std::string token;
-        while (std::getline(iss, token, ',')) {
-            // Trim
-            auto start = token.find_first_not_of(" \t");
-            auto end = token.find_last_not_of(" \t");
-            if (start != std::string::npos) {
-                exts.insert(token.substr(start, end - start + 1));
-            }
-        }
-    }
-    return exts;
-}
-
 void McpHttpServer::setup_routes() {
-    // ── OPTIONS (CORS preflight) ────────────────────────────────
-    server_->Options(".*", [this](const httplib::Request& req, httplib::Response& res) {
-        std::string origin = req.get_header_value("Origin");
-        if (is_cors_allowed(origin)) {
-            res.set_header("Access-Control-Allow-Origin", origin);
-            res.set_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
-            res.set_header("Access-Control-Allow-Headers",
-                "Content-Type, Accept, X-Requested-With, Mcp-Session-Id, Mcp-Protocol-Version");
-            if (req.get_header_value("Access-Control-Request-Private-Network") == "true") {
-                res.set_header("Access-Control-Allow-Private-Network", "true");
-            }
+    auto validate_origin = [this](const httplib::Request& req,
+                                  httplib::Response& res) -> bool {
+        const std::string origin = req.get_header_value("Origin");
+        if (origin.empty()) return true;
+        if (!is_cors_allowed(origin)) {
+            set_http_error(res, 403, "Forbidden: invalid Origin");
+            return false;
         }
-        res.status = 200;
+        res.set_header("Access-Control-Allow-Origin", origin);
+        res.set_header("Vary", "Origin");
+        return true;
+    };
+
+    auto validate_streamable_post = [validate_origin](const httplib::Request& req,
+                                                       httplib::Response& res) -> bool {
+        if (!validate_origin(req, res)) return false;
+
+        const std::string content_type = req.get_header_value("Content-Type");
+        if (!content_type.empty() &&
+            !header_has_media_type(content_type, "application/json")) {
+            set_http_error(res, 415, "Unsupported Media Type: expected application/json");
+            return false;
+        }
+
+        const std::string accept = req.get_header_value("Accept");
+        if (!header_has_media_type(accept, "application/json") ||
+            !header_has_media_type(accept, "text/event-stream")) {
+            set_http_error(res, 406,
+                "Not Acceptable: Accept must include application/json and text/event-stream");
+            return false;
+        }
+
+        const std::string version = req.get_header_value("MCP-Protocol-Version");
+        if (!version.empty() && !mcp::McpProtocol::is_supported_protocol_version(version)) {
+            set_http_error(res, 400, "Bad Request: unsupported MCP-Protocol-Version");
+            return false;
+        }
+        return true;
+    };
+    // ── OPTIONS (CORS preflight) ────────────────────────────────
+    server_->Options(".*", [validate_origin](const httplib::Request& req,
+                                              httplib::Response& res) {
+        if (!validate_origin(req, res)) return;
+        res.set_header("Access-Control-Allow-Methods", "POST, GET, DELETE, OPTIONS");
+        res.set_header("Access-Control-Allow-Headers",
+            "Content-Type, Accept, X-Requested-With, MCP-Session-Id, MCP-Protocol-Version");
+        if (req.get_header_value("Access-Control-Request-Private-Network") == "true") {
+            res.set_header("Access-Control-Allow-Private-Network", "true");
+        }
+        res.status = 204;
     });
 
     // ── POST /mcp (Streamable HTTP) ────────────────────────────
-    server_->Post("/mcp", [this](const httplib::Request& req, httplib::Response& res) {
-        // CORS
-        std::string origin = req.get_header_value("Origin");
-        if (is_cors_allowed(origin)) {
-            res.set_header("Access-Control-Allow-Origin", origin);
-        }
+    server_->Post("/mcp", [this, validate_streamable_post](const httplib::Request& req,
+                                                            httplib::Response& res) {
+        if (!validate_streamable_post(req, res)) return;
 
         // Body size limit (10MB)
         if (req.body.size() > 10 * 1024 * 1024) {
-            res.status = 413;
-            res.set_content("Payload Too Large: exceeds 10485760 bytes\n", "text/plain");
+            set_http_error(res, 413, "Payload Too Large: exceeds 10485760 bytes");
             return;
         }
 
         // Parse extensions
-        auto exts = parse_extensions(extract_query_string(req.path));
-        protocol_.set_enabled_extensions(exts);
-        protocol_.set_protocol_version("2025-06-18");
+        protocol_.set_enabled_extensions(request_extensions(req));
 
         // Dispatch
         auto response = protocol_.registry().dispatch(req.body);
 
         if (!response.has_value()) {
-            // Notification
+            // Accepted JSON-RPC notifications and responses have no HTTP body.
             res.status = 202;
-            res.set_content("Accepted", "application/json");
         } else {
             res.status = 200;
             res.set_content(response->dump(), "application/json");
         }
     });
 
+    // This server does not initiate server-to-client messages on /mcp.
+    server_->Get("/mcp", [validate_origin](const httplib::Request& req,
+                                           httplib::Response& res) {
+        if (!validate_origin(req, res)) return;
+        res.status = 405;
+        res.set_header("Allow", "POST, OPTIONS");
+    });
+
+    // Streamable HTTP sessions are not allocated, so explicit termination is unsupported.
+    server_->Delete("/mcp", [validate_origin](const httplib::Request& req,
+                                               httplib::Response& res) {
+        if (!validate_origin(req, res)) return;
+        res.status = 405;
+        res.set_header("Allow", "POST, OPTIONS");
+    });
+
     // ── GET /sse (SSE transport) ────────────────────────────────
-    server_->Get("/sse", [this](const httplib::Request& req, httplib::Response& res) {
-        std::string origin = req.get_header_value("Origin");
+    server_->Get("/sse", [this, validate_origin](const httplib::Request& req,
+                                                 httplib::Response& res) {
+        if (!validate_origin(req, res)) return;
 
         auto conn = std::make_shared<SseConnection>();
         conn->session_id = uuid_v4();
@@ -285,9 +319,6 @@ void McpHttpServer::setup_routes() {
 
         res.set_header("Cache-Control", "no-cache");
         res.set_header("Connection", "keep-alive");
-        if (is_cors_allowed(origin)) {
-            res.set_header("Access-Control-Allow-Origin", origin);
-        }
 
         // Use chunked content provider for SSE
         res.set_chunked_content_provider(
@@ -297,30 +328,34 @@ void McpHttpServer::setup_routes() {
                 if (offset == 0) {
                     std::string event = "event: endpoint\ndata: /sse?session=" +
                                         conn->session_id + "\n\n";
-                    sink.write(event.data(), event.size());
+                    if (!sink.write(event.data(), event.size())) return false;
                 }
 
-                // Keep alive with pings
-                auto last_ping = std::chrono::steady_clock::now();
+                // Deliver queued JSON-RPC messages and keep the stream alive.
                 while (conn->alive.load() && running_.load()) {
-                    auto now = std::chrono::steady_clock::now();
-                    auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-                        now - last_ping).count();
-
-                    if (elapsed >= 30) {
-                        std::string ping = "event: ping\ndata: {}\n\n";
-                        if (!sink.write(ping.data(), ping.size())) {
-                            break;
+                    std::string message;
+                    {
+                        std::unique_lock<std::mutex> lock(conn->mutex);
+                        conn->wake.wait_for(lock, std::chrono::seconds(30), [&conn] {
+                            return !conn->messages.empty() || !conn->alive.load();
+                        });
+                        if (!conn->messages.empty()) {
+                            message = std::move(conn->messages.front());
+                            conn->messages.pop_front();
                         }
-                        last_ping = now;
                     }
-                    std::this_thread::sleep_for(std::chrono::seconds(1));
+
+                    const std::string event = message.empty()
+                        ? ": ping\n\n"
+                        : "event: message\ndata: " + message + "\n\n";
+                    if (!sink.write(event.data(), event.size())) break;
                 }
                 return false; // Close connection
             },
             [this, conn](bool) {
                 // Cleanup on disconnect
                 conn->alive.store(false);
+                conn->wake.notify_all();
                 std::lock_guard<std::mutex> lock(sse_mutex_);
                 sse_connections_.erase(conn->session_id);
             }
@@ -328,53 +363,52 @@ void McpHttpServer::setup_routes() {
     });
 
     // ── POST /sse?session=X (SSE request) ───────────────────────
-    server_->Post("/sse", [this](const httplib::Request& req, httplib::Response& res) {
-        std::string origin = req.get_header_value("Origin");
-        if (is_cors_allowed(origin)) {
-            res.set_header("Access-Control-Allow-Origin", origin);
-        }
+    server_->Post("/sse", [this, validate_origin](const httplib::Request& req,
+                                                  httplib::Response& res) {
+        if (!validate_origin(req, res)) return;
 
-        auto params = parse_query(extract_query_string(req.path));
-        auto it = params.find("session");
-        if (it == params.end()) {
-            res.status = 400;
-            res.set_content("Missing ?session for SSE POST\n", "text/plain");
+        if (!req.has_param("session")) {
+            set_http_error(res, 400, "Missing ?session for SSE POST");
             return;
         }
 
-        std::string session_id = it->second;
+        const std::string session_id = req.get_param_value("session");
+        std::shared_ptr<SseConnection> connection;
+        {
+            std::lock_guard<std::mutex> lock(sse_mutex_);
+            auto it = sse_connections_.find(session_id);
+            if (it != sse_connections_.end() && it->second->alive.load()) {
+                connection = it->second;
+            }
+        }
+        if (!connection) {
+            set_http_error(res, 404, "SSE session not found");
+            return;
+        }
 
         // Parse extensions
-        auto exts = parse_extensions(extract_query_string(req.path));
-        protocol_.set_enabled_extensions(exts);
-        protocol_.set_protocol_version("2024-11-05");
+        protocol_.set_enabled_extensions(request_extensions(req));
 
         // Dispatch
         auto response = protocol_.registry().dispatch(req.body);
 
-        // Send response via SSE if we have a connection
+        // Send the JSON-RPC response through the established SSE stream.
         if (response.has_value()) {
-            std::lock_guard<std::mutex> lock(sse_mutex_);
-            auto conn_it = sse_connections_.find(session_id);
-            if (conn_it != sse_connections_.end() && conn_it->second->alive.load()) {
-                // Note: We can't write directly to the SSE connection from here
-                // because cpp-httplib's chunked provider runs in a different thread.
-                // For now, we return the response directly in the POST response
-                // (which is the Streamable HTTP behavior, adequate for most clients).
+            {
+                std::lock_guard<std::mutex> lock(connection->mutex);
+                connection->messages.push_back(response->dump());
             }
+            connection->wake.notify_one();
         }
 
-        // Return 202 Accepted
+        // Legacy HTTP+SSE accepts the POST separately from stream delivery.
         res.status = 202;
-        res.set_content(req.body, "application/json");
     });
 
     // ── GET /output/{id}.json (download cached output) ──────────
-    server_->Get(R"(/output/([a-f0-9\-]+)\.json)", [this](const httplib::Request& req, httplib::Response& res) {
-        std::string origin = req.get_header_value("Origin");
-        if (is_cors_allowed(origin)) {
-            res.set_header("Access-Control-Allow-Origin", origin);
-        }
+    server_->Get(R"(/output/([a-f0-9\-]+)\.json)",
+        [this, validate_origin](const httplib::Request& req, httplib::Response& res) {
+        if (!validate_origin(req, res)) return;
 
         std::string output_id = req.matches[1];
         json cached = protocol_.get_cached_output(output_id);
@@ -391,7 +425,7 @@ void McpHttpServer::setup_routes() {
 
     // ── 404 catch-all ───────────────────────────────────────────
     server_->set_error_handler([](const httplib::Request&, httplib::Response& res) {
-        if (res.status == 404) {
+        if (res.status == 404 && res.body.empty()) {
             res.set_content("Not Found\n", "text/plain");
         }
     });

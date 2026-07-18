@@ -12,6 +12,7 @@
 #ifndef IDA_MCP_TESTING
 
 #include <atomic>
+#include <string>
 
 namespace idasync {
 
@@ -23,6 +24,28 @@ public:
     ~SuppressDialogs();
     SuppressDialogs(const SuppressDialogs&) = delete;
     SuppressDialogs& operator=(const SuppressDialogs&) = delete;
+};
+
+/// Scoped semantic response for IDA's one-line identifier prompt. The
+/// pseudocode Rename action uses this prompt internally; intercepting it keeps
+/// automation inside IDA's UI API and avoids coordinates, OCR, and keystroke
+/// timing.
+class RenameDialogInput {
+public:
+    explicit RenameDialogInput(std::string requested_name);
+    ~RenameDialogInput();
+    RenameDialogInput(const RenameDialogInput&) = delete;
+    RenameDialogInput& operator=(const RenameDialogInput&) = delete;
+
+    bool prompt_seen() const { return prompt_seen_; }
+    bool message_seen() const { return message_seen_; }
+
+private:
+    friend struct dialog_listener_t;
+
+    std::string requested_name_;
+    bool prompt_seen_ = false;
+    bool message_seen_ = false;
 };
 
 /// Install the UI notification hook. Call once at plugin startup.
@@ -43,6 +66,16 @@ public:
     ~SuppressDialogs() = default;
     SuppressDialogs(const SuppressDialogs&) = delete;
     SuppressDialogs& operator=(const SuppressDialogs&) = delete;
+};
+
+class RenameDialogInput {
+public:
+    explicit RenameDialogInput(std::string) {}
+    ~RenameDialogInput() = default;
+    RenameDialogInput(const RenameDialogInput&) = delete;
+    RenameDialogInput& operator=(const RenameDialogInput&) = delete;
+    bool prompt_seen() const { return false; }
+    bool message_seen() const { return false; }
 };
 
 inline void install_dialog_hook() {}

@@ -9,15 +9,37 @@
 #include <idp.hpp>
 #include <kernwin.hpp>
 #include <atomic>
+#include <stdexcept>
+#include <utility>
 
 namespace idasync {
 
 // Reference count of active SuppressDialogs guards.
 // When > 0, the UI hook auto-dismisses dialogs.
 static std::atomic<int> g_suppress_count{0};
+static RenameDialogInput* g_rename_input = nullptr;
 
 struct dialog_listener_t : public event_listener_t {
-    ssize_t idaapi on_event(ssize_t code, va_list) override {
+    ssize_t idaapi on_event(ssize_t code, va_list arguments) override {
+        if (g_rename_input != nullptr) {
+            if (code == ui_ask_str) {
+                qstring* value = va_arg(arguments, qstring*);
+                const int history = va_arg(arguments, int);
+                if (value != nullptr && (history == HIST_IDENT || history == HIST_IDENT2)) {
+                    *value = g_rename_input->requested_name_.c_str();
+                    g_rename_input->prompt_seen_ = true;
+                    return 1;
+                }
+            } else if (code == ui_mbox) {
+                // IDA may display a warning for a successful stack-backed
+                // local rename as well as for a rejected name. Record and
+                // dismiss it; the refreshed pseudocode decides which occurred.
+                g_rename_input->message_seen_ = true;
+                msg("[MCP] Auto-dismissed local-rename message box\n");
+                return 1;
+            }
+        }
+
         if (g_suppress_count.load(std::memory_order_relaxed) <= 0)
             return 0;
 
@@ -48,6 +70,18 @@ SuppressDialogs::SuppressDialogs() {
 
 SuppressDialogs::~SuppressDialogs() {
     g_suppress_count.fetch_sub(1, std::memory_order_relaxed);
+}
+
+RenameDialogInput::RenameDialogInput(std::string requested_name)
+    : requested_name_(std::move(requested_name)) {
+    if (g_rename_input != nullptr) {
+        throw std::logic_error("A pseudocode rename prompt is already active");
+    }
+    g_rename_input = this;
+}
+
+RenameDialogInput::~RenameDialogInput() {
+    if (g_rename_input == this) g_rename_input = nullptr;
 }
 
 void install_dialog_hook() {

@@ -83,11 +83,22 @@ json McpProtocol::get_cached_output(const std::string& output_id) const {
 }
 
 void McpProtocol::set_enabled_extensions(const std::set<std::string>& exts) {
+    std::lock_guard<std::mutex> lock(extensions_mutex_);
     enabled_extensions_ = exts;
 }
 
-void McpProtocol::set_protocol_version(const std::string& version) {
-    protocol_version_ = version;
+bool McpProtocol::is_supported_protocol_version(const std::string& version) {
+    static const std::set<std::string> supported = {
+        "2024-11-05",
+        "2025-03-26",
+        "2025-06-18",
+        "2025-11-25",
+    };
+    return supported.count(version) != 0;
+}
+
+const char* McpProtocol::latest_protocol_version() {
+    return "2025-11-25";
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -99,15 +110,22 @@ json McpProtocol::mcp_ping(const json&) {
 }
 
 json McpProtocol::mcp_initialize(const json& params) {
+    std::string requested_version;
+    if (params.is_object()) {
+        requested_version = params.value("protocolVersion", "");
+    }
+    const std::string selected_version = is_supported_protocol_version(requested_version)
+        ? requested_version
+        : latest_protocol_version();
+
     return {
-        {"protocolVersion", protocol_version_},
+        {"protocolVersion", selected_version},
         {"capabilities", {
             {"tools", json::object()},
             {"resources", {
                 {"subscribe", false},
                 {"listChanged", false},
             }},
-            {"prompts", json::object()},
         }},
         {"serverInfo", {
             {"name", name_},
@@ -117,11 +135,17 @@ json McpProtocol::mcp_initialize(const json& params) {
 }
 
 json McpProtocol::mcp_tools_list(const json&) {
+    std::set<std::string> enabled_extensions;
+    {
+        std::lock_guard<std::mutex> lock(extensions_mutex_);
+        enabled_extensions = enabled_extensions_;
+    }
+
     json tools = json::array();
     for (const auto& entry : tools_) {
         // Check extension group
         if (!entry.extension_group.empty() &&
-            enabled_extensions_.count(entry.extension_group) == 0) {
+            enabled_extensions.count(entry.extension_group) == 0) {
             continue;
         }
 
@@ -159,8 +183,12 @@ json McpProtocol::mcp_tools_call(const json& params) {
     }
 
     // Check extension
-    if (!found->extension_group.empty() &&
-        enabled_extensions_.count(found->extension_group) == 0) {
+    bool extension_enabled = true;
+    if (!found->extension_group.empty()) {
+        std::lock_guard<std::mutex> lock(extensions_mutex_);
+        extension_enabled = enabled_extensions_.count(found->extension_group) != 0;
+    }
+    if (!extension_enabled) {
         return {
             {"content", json::array({{{"type", "text"},
                 {"text", "Tool '" + name + "' requires extension '" +

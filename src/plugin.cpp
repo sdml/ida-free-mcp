@@ -9,9 +9,8 @@
 #include <idp.hpp>
 #include <loader.hpp>
 #include <kernwin.hpp>
-#include <hexrays.hpp>
 
-#include <nlohmann/json.hpp>
+#include <json.hpp>
 
 #include <chrono>
 #include <cstdlib>
@@ -160,7 +159,7 @@ struct McpPlugmod : public plugmod_t {
         idasync::install_dialog_hook();
 
         // Create protocol and register everything
-        protocol = std::make_unique<mcp::McpProtocol>("ida-pro-mcp", IDA_MCP_VERSION);
+        protocol = std::make_unique<mcp::McpProtocol>("ida-free-mcp", IDA_MCP_VERSION);
 
         register_core_tools(*protocol);
         register_analysis_tools(*protocol);
@@ -170,10 +169,6 @@ struct McpPlugmod : public plugmod_t {
         register_stack_tools(*protocol);
         register_decompiler_tools(*protocol);
         register_resources(*protocol);
-
-        // Log decompiler availability
-        bool has_hexrays = init_hexrays_plugin();
-        msg("[MCP] Hex-Rays decompiler: %s\n", has_hexrays ? "available" : "not available");
 
         // Start HTTP server (auto-increments port if in use)
         http_server = std::make_unique<server::McpHttpServer>(*protocol);
@@ -217,8 +212,8 @@ plugin_t PLUGIN = {
     init,                          // init
     nullptr,                       // term (handled by plugmod_t destructor)
     nullptr,                       // run (handled by plugmod_t::run)
-    "IDA Pro MCP Server (Native)", // comment
-    "Native MCP server for LLM-assisted reverse engineering", // help
+    "IDA Free MCP Server (Native)", // comment
+    "Native IDA Free MCP server for LLM-assisted reverse engineering", // help
     "MCP",                         // wanted_name
     "Ctrl-Alt-M",                  // wanted_hotkey
 };

@@ -3,6 +3,8 @@
 #include "mcp.h"
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -23,7 +25,9 @@ namespace server {
 struct SseConnection {
     std::string session_id;
     std::atomic<bool> alive{true};
-    // Response is written directly by the chunked content provider
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::deque<std::string> messages;
 };
 
 // ═══════════════════════════════════════════════════════════════════
@@ -59,14 +63,12 @@ private:
     std::mutex sse_mutex_;
     std::unordered_map<std::string, std::shared_ptr<SseConnection>> sse_connections_;
 
-    // CORS
+    // Origin/CORS validation
     bool is_cors_allowed(const std::string& origin) const;
 
     // Route handlers
     void setup_routes();
 
-    // Parse ?ext= query parameter
-    std::set<std::string> parse_extensions(const std::string& query_string);
 };
 
 } // namespace server

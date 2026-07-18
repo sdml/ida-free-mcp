@@ -113,14 +113,14 @@ public:
     /// Set enabled extensions for the current request.
     void set_enabled_extensions(const std::set<std::string>& exts);
 
-    /// Set protocol version for the current request.
-    void set_protocol_version(const std::string& version);
+    /// Protocol versions understood by this server.
+    static bool is_supported_protocol_version(const std::string& version);
+    static const char* latest_protocol_version();
 
 private:
     std::string name_;
     std::string version_;
     std::string download_base_url_ = "http://127.0.0.1:13337"; // Overridden by plugin with actual port
-    std::string protocol_version_ = "2025-06-18";
 
     // Tool management
     struct ToolEntry {
@@ -134,6 +134,7 @@ private:
     std::vector<ResourceDef> resources_;
 
     // Extension groups
+    mutable std::mutex extensions_mutex_;
     std::set<std::string> enabled_extensions_;
 
     // Output cache

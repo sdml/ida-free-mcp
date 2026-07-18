@@ -44,9 +44,10 @@ Multiple IDA sessions can run MCP simultaneously — the port auto-increments if
 
 ## Requirements
 
-- **CMake** 3.16+, **C++17** compiler (GCC, Clang, or MSVC)
+- **CMake** 3.16+ and a **C++17** compiler (GCC, Clang, or MSVC)
 - **IDA SDK** (for building the plugin; not needed for tests)
-- **IDA Pro / IDA Free** 9.0+
+- **IDA Free 9.3**. Windows x64 is live-validated; CI also build-checks Linux and macOS.
+- **Ninja Multi-Config** for the `build.bat` quick start (CMake 3.17+ and `ninja` on `PATH`). Manual CMake builds may use another generator.
 
 ## Building
 
@@ -60,7 +61,7 @@ Multiple IDA sessions can run MCP simultaneously — the port auto-increments if
 build.bat
 ```
 
-Both scripts build tests, run them, build the plugin, and install it. Set `IDASDK` to override the SDK path (default: `idasdk/src` submodule) and `IDA_PLUGINS_DIR` to override the install directory (`build.sh` default: `~/ida-free-9.4/plugins`).
+`build.sh` builds and runs the tests, builds the plugin, and installs it. Set `IDA_PLUGINS_DIR` to override the install directory (default: `~/ida-free-9.4/plugins`). On Windows, `build.bat` builds and runs the tests and builds the plugin. Use `build.bat --install` to install it, optionally passing a plugin directory after `--install`. Both scripts accept an `IDASDK` override (default: the `idasdk/src` submodule).
 
 ### Manual build
 
@@ -74,7 +75,7 @@ cmake -S . -B build/plugin -DBUILD_PLUGIN=ON -DBUILD_TESTS=OFF -DIDASDK=/path/to
 cmake --build build/plugin --config Release
 ```
 
-Copy the built plugin (`ida_mcp.so` / `.dll` / `.dylib`) to your IDA `plugins/` directory.
+The local Windows artifact is `build/windows-x64/plugin/Release/ida_mcp.dll`. Copy it to IDA Free's `plugins/` directory only while IDA is stopped. The release workflow publishes that binary as `ida_mcp-windows-x64.dll`.
 
 Pre-built binaries are available on the [releases page](https://github.com/0xshlomil/ida-free-mcp/releases).
 
@@ -88,13 +89,13 @@ IDA Plugin (plugin.cpp)
        └─ McpHttpServer (server.h)    ← HTTP routes, CORS, SSE
 ```
 
-All IDA SDK calls are marshalled to IDA's main thread via `execute_sync(MFF_WRITE)` with timeout and cancellation support.
+All IDA SDK and widget operations are marshalled to IDA's main thread via `execute_sync(MFF_WRITE)` with timeout and cancellation support. Most tools wrap the entire handler. `decompile` and pseudocode-local `rename` keep orchestration on the MCP worker and schedule individual UI stages on the main thread so each `process_ui_action` runs in a separate UI request.
 
 **Transports:** Streamable HTTP (`POST /mcp`) and SSE (`GET /sse`).
 
 ## Tools & Resources
 
-**37 tools** organized into 7 groups. Every tool runs on IDA's main thread via `execute_sync` for thread safety.
+**36 tools** organized into 7 groups. Pure validation and batch orchestration may run on an MCP worker; every operation that touches IDA state or widgets runs on IDA's main thread.
 
 | Group | Tools |
 |---|---|
@@ -104,9 +105,53 @@ All IDA SDK calls are marshalled to IDA's main thread via `execute_sync(MFF_WRIT
 | **Modify** | `set_comments`, `rename`, `patch_asm`, `define_func`, `define_code`, `undefine` |
 | **Types** | `declare_type`, `read_struct`, `search_structs`, `set_type` |
 | **Stack** | `stack_frame`, `declare_stack`, `delete_stack` |
-| **Decompiler** | `decompile`, `hexrays_diag`, `debug_mode` |
+| **Pseudocode GUI** | `decompile`, `debug_mode` |
 
-> **Note:** The `decompile` tool works on both IDA Pro and IDA Free. It uses GUI-based decompilation (triggers F5 and reads the pseudocode widget) — no Hex-Rays SDK initialization required. The `hexrays_diag` tool reports SDK status for diagnostics only; `init_hexrays_plugin: false` is expected on IDA Free and does not affect decompilation.
+`decompile` uses the IDA Free GUI action `hx:GenPseudo` and reads the custom pseudocode viewer. It does not initialize or call the programmatic Hex-Rays SDK interface.
+
+### Renaming structure fields and pseudocode locals in IDA Free
+
+The unified `rename` tool can persistently rename a direct member of a named structure or union
+through IDA's ordinary type system. This operation does not require the Hex-Rays SDK:
+
+```json
+{
+  "batch": {
+    "struct": [
+      {
+        "struct": "WeaponInfo",
+        "old": "field_4",
+        "name": "damage"
+      }
+    ]
+  }
+}
+```
+
+Each result identifies the type and member, reports the UDT kind and member index, and sets
+`persisted` and `verified` only after reloading the named type from IDA's local type library.
+Invalid identifiers, missing types or members, collisions, frame types, read-only stock types,
+and persistence failures are reported per item.
+
+The unified `rename` tool distinguishes IDA stack-frame members from pseudocode locals. Use `batch.stack` only for a frame member. Use `batch.local` for register locals, ordinary stack locals, split/generated aliases, and already user-named pseudocode locals. The two operations never silently fall back to one another.
+
+```json
+{
+  "batch": {
+    "local": [
+      {
+        "addr": "0xA3A80",
+        "old": "baseForwardSpeeda",
+        "name": "vAdjustedForwardSpeed"
+      }
+    ]
+  }
+}
+```
+
+For each local item, the plugin serializes access to IDA's UI, opens the function with `hx:GenPseudo`, finds the exact whole-identifier declaration, moves the custom-viewer cursor there, invokes `hx:Rename` (or IDA's ordinary `Rename` action), and semantically answers IDA's identifier prompt. It verifies the refreshed view, closes and reopens pseudocode, and reports `ok: true` only when the requested name is still present. Results include `backend: "ida_free_gui"`, `lvar_changed`, `verified`, `persisted`, the normalized function address, and a detailed error on failure.
+
+This backend depends on the interactive pseudocode and Rename actions bundled with IDA Free 9.3. It intentionally does not expose SDK-only decompiler comments, local-variable tables, locators, type editing, or other programmatic decompiler facilities. GUI operations are sequential and a local batch is not atomic.
 
 **11 MCP resources** for read access to IDA state: `ida://idb/metadata`, `ida://idb/segments`, `ida://idb/entrypoints`, `ida://cursor`, `ida://selection`, `ida://types`, `ida://structs`, `ida://struct/{name}`, `ida://import/{name}`, `ida://export/{name}`, `ida://xrefs/from/{addr}`.
 

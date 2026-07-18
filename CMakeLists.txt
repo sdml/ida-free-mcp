@@ -40,6 +40,8 @@ if(BUILD_PLUGIN)
         src/tools/analysis.cpp
         src/tools/memory.cpp
         src/tools/modify.cpp
+        src/tools/pseudocode_gui.cpp
+        src/tools/rename_common.cpp
         src/tools/types.cpp
         src/tools/stack.cpp
         src/tools/decompiler.cpp
@@ -118,9 +120,14 @@ if(BUILD_TESTS)
     add_executable(ida_mcp_tests
         tests/test_main.cpp
         tests/test_jsonrpc.cpp
+        tests/test_rename.cpp
+        tests/test_server.cpp
         tests/test_utils.cpp
         # Sources under test (IDA-independent parts)
         src/jsonrpc.cpp
+        src/mcp.cpp
+        src/server.cpp
+        src/tools/rename_common.cpp
         src/utils.cpp
     )
 
