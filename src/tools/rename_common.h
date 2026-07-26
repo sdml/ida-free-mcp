@@ -49,6 +49,8 @@ class PseudocodeLocalBackend {
 public:
     virtual ~PseudocodeLocalBackend() = default;
 
+    virtual void report_stage(const std::string&,
+                              const std::string&) {}
     virtual bool find_function(ea_t address, ea_t& function_address,
                                std::string& error) = 0;
     virtual bool is_valid_identifier(const std::string& name) = 0;
@@ -65,7 +67,12 @@ public:
                                    std::string& error) = 0;
 };
 
-using RenameItemHandler = std::function<json(const json& item)>;
+using RenameItemHandler =
+    std::function<json(const json& item, size_t item_index)>;
+using RenameItemCleanup = std::function<void(
+    const std::string& category,
+    const json& item,
+    size_t item_index)>;
 
 struct RenameBatchHandlers {
     RenameItemHandler func;
@@ -73,6 +80,7 @@ struct RenameBatchHandlers {
     RenameItemHandler struct_member;
     RenameItemHandler stack;
     RenameItemHandler local;
+    RenameItemCleanup after_item;
 };
 
 /// Execute a validated unified rename batch. Object, array, and null category

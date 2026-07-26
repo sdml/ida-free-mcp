@@ -38,7 +38,7 @@ JSON-RPC 2.0 (jsonrpc.h)  →  MCP Protocol (mcp.h)  →  HTTP Server (server.h)
 
 **Plugin lifecycle**: `plugin.cpp` defines `McpPlugmod` which creates `McpProtocol`, registers all tools and resources, then starts `McpHttpServer`. Toggled via Ctrl+Alt+M in IDA.
 
-**Thread synchronization** (`sync.h`): All IDA SDK and widget operations must run on the main thread. `execute_on_main_thread()` uses IDA's `execute_sync(MFF_WRITE)` with timeout and cancellation support. Most handlers use `ida_sync_tool()` around the whole operation. `decompile` and pseudocode-local `rename` orchestrate on the MCP worker and schedule each UI stage separately because IDA processes at most one `process_ui_action()` in a UI request.
+**Thread synchronization** (`sync.h`): All IDA SDK and widget operations must run on the main thread. `execute_on_main_thread()` queues a heap-owned `execute_sync(MFF_WRITE | MFF_NOWAIT)` request, then waits with bounded timeout and cancellation support; callbacks must own their captured inputs because a request that has already started may finish after the waiting MCP worker times out. Most handlers use `ida_sync_tool()` around the whole operation. `decompile` and pseudocode-local `rename` orchestrate on the MCP worker and schedule each UI stage separately because IDA processes at most one `process_ui_action()` in a UI request. Closing and reopening a pseudocode widget must also use separate UI requests so Hex-Rays view teardown completes before navigation resumes.
 
 **Tool groups** (each in `src/tools/`): core, analysis, memory, modify, types, stack, decompiler. Each file exports a `register_*_tools(McpProtocol&)` function called from `plugin.cpp`.
 

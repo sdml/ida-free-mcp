@@ -89,7 +89,7 @@ IDA Plugin (plugin.cpp)
        └─ McpHttpServer (server.h)    ← HTTP routes, CORS, SSE
 ```
 
-All IDA SDK and widget operations are marshalled to IDA's main thread via `execute_sync(MFF_WRITE)` with timeout and cancellation support. Most tools wrap the entire handler. `decompile` and pseudocode-local `rename` keep orchestration on the MCP worker and schedule individual UI stages on the main thread so each `process_ui_action` runs in a separate UI request.
+All IDA SDK and widget operations are marshalled to IDA's main thread with heap-owned `execute_sync(MFF_WRITE | MFF_NOWAIT)` requests. The MCP worker can therefore enforce a timeout even when IDA's UI thread is unavailable; queued requests are canceled, while callbacks that already started retain their captured state until they finish. Most tools wrap the entire handler. `decompile` and pseudocode-local `rename` keep orchestration on the MCP worker and schedule individual UI stages on the main thread so each `process_ui_action` runs in a separate UI request.
 
 **Transports:** Streamable HTTP (`POST /mcp`) and SSE (`GET /sse`).
 
@@ -149,9 +149,11 @@ The unified `rename` tool distinguishes IDA stack-frame members from pseudocode 
 }
 ```
 
-For each local item, the plugin serializes access to IDA's UI, opens the function with `hx:GenPseudo`, finds the exact whole-identifier declaration, moves the custom-viewer cursor there, invokes `hx:Rename` (or IDA's ordinary `Rename` action), and semantically answers IDA's identifier prompt. It verifies the refreshed view, closes and reopens pseudocode, and reports `ok: true` only when the requested name is still present. Results include `backend: "ida_free_gui"`, `lvar_changed`, `verified`, `persisted`, the normalized function address, and a detailed error on failure.
+For each local item, the plugin serializes access to IDA's UI, opens the function with `hx:GenPseudo`, finds the exact whole-identifier declaration, moves the custom-viewer cursor there, invokes `hx:Rename` (or IDA's ordinary `Rename` action), and semantically answers IDA's identifier prompt. It verifies the refreshed view, closes pseudocode, returns to IDA's UI loop, and only then reopens it for persistence verification. The close and reopen must not occur in one UI callback: Hex-Rays can still be tearing down its current-view context until `close_widget()` returns to the event loop. Results report `ok: true` only when the requested name remains present and include `backend: "ida_free_gui"`, `lvar_changed`, `verified`, `persisted`, the normalized function address, and a detailed error on failure.
 
-This backend depends on the interactive pseudocode and Rename actions bundled with IDA Free 9.3. It intentionally does not expose SDK-only decompiler comments, local-variable tables, locators, type editing, or other programmatic decompiler facilities. GUI operations are sequential and a local batch is not atomic.
+One batch uses a single GUI backend and processes local items sequentially. Every item gets independent open, resolution, submit, refresh, reopen, verification, result, and cleanup stages. An ambiguous or missing name is a per-item error and does not prevent later items from running. A main-thread timeout marks the GUI session unusable, so later items fail without queuing more work behind a stalled UI. Diagnostic stage messages are written to IDA's output window with the batch item index, address, and requested rename.
+
+This backend depends on the interactive pseudocode and Rename actions bundled with IDA Free 9.3. It intentionally does not expose SDK-only decompiler comments, local-variable tables, locators, type editing, or other programmatic decompiler facilities. GUI operations are sequential and a local batch is not atomic. A timeout can bound the MCP response and safely cancel queued work, but it cannot interrupt an IDA callback that has already started; if IDA itself is stuck inside that callback, the application may still require manual recovery.
 
 **11 MCP resources** for read access to IDA state: `ida://idb/metadata`, `ida://idb/segments`, `ida://idb/entrypoints`, `ida://cursor`, `ida://selection`, `ida://types`, `ida://structs`, `ida://struct/{name}`, `ida://import/{name}`, `ida://export/{name}`, `ida://xrefs/from/{addr}`.
 

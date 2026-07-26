@@ -20,7 +20,7 @@ namespace {
 constexpr int kMaxPlaces = 50000;
 constexpr int kMaxGeneratedLines = 5000;
 
-std::mutex g_operation_mutex;
+std::timed_mutex g_operation_mutex;
 
 bool is_pseudocode_widget(TWidget* widget) {
     return widget != nullptr && get_widget_type(widget) == BWN_PSEUDOCODE;
@@ -136,7 +136,7 @@ bool snapshot_matches_function(const Snapshot& snapshot, ea_t function_address) 
 
 } // namespace
 
-std::mutex& operation_mutex() {
+std::timed_mutex& operation_mutex() {
     return g_operation_mutex;
 }
 
@@ -167,6 +167,10 @@ Snapshot& Snapshot::operator=(Snapshot&& other) noexcept {
 
 void Snapshot::clear() {
     for (place_t* place : line_places) qfree(place);
+    abandon();
+}
+
+void Snapshot::abandon() {
     line_places.clear();
     document.lines.clear();
     widget_name.clear();
@@ -266,16 +270,11 @@ bool move_cursor(const Snapshot& snapshot,
     return true;
 }
 
-bool reopen(ea_t function_address, Snapshot& snapshot, std::string& error) {
+void close_for_reopen(Snapshot& snapshot) {
     if (is_pseudocode_widget(snapshot.widget)) {
         close_widget(snapshot.widget, WCLS_SAVE);
     }
     snapshot.clear();
-    if (!open(function_address, snapshot, error)) {
-        error = "Could not reopen pseudocode: " + error;
-        return false;
-    }
-    return true;
 }
 
 } // namespace pseudocode_gui

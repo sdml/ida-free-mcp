@@ -122,11 +122,13 @@ if(BUILD_TESTS)
         tests/test_jsonrpc.cpp
         tests/test_rename.cpp
         tests/test_server.cpp
+        tests/test_sync.cpp
         tests/test_utils.cpp
         # Sources under test (IDA-independent parts)
         src/jsonrpc.cpp
         src/mcp.cpp
         src/server.cpp
+        src/sync.cpp
         src/tools/rename_common.cpp
         src/utils.cpp
     )

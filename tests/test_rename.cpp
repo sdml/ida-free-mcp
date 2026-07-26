@@ -420,25 +420,25 @@ TEST_CASE("mixed function data struct stack and local batch dispatches every ope
     int struct_calls = 0;
     int stack_calls = 0;
     rename_tool::RenameBatchHandlers handlers;
-    handlers.func = [&](const json& item) {
+    handlers.func = [&](const json& item, size_t) {
         ++function_calls;
         return json{{"addr", item["addr"]}, {"name", item["name"]}, {"ok", true}};
     };
-    handlers.data = [&](const json& item) {
+    handlers.data = [&](const json& item, size_t) {
         ++data_calls;
         return json{{"old", item["old"]}, {"new", item["new"]}, {"ok", true}};
     };
-    handlers.struct_member = [&](const json& item) {
+    handlers.struct_member = [&](const json& item, size_t) {
         ++struct_calls;
         return json{{"struct", item["struct"]}, {"old", item["old"]},
                     {"name", item["name"]}, {"ok", true}};
     };
-    handlers.stack = [&](const json& item) {
+    handlers.stack = [&](const json& item, size_t) {
         ++stack_calls;
         return json{{"addr", item["addr"]}, {"old", item["old"]},
                     {"name", item["name"]}, {"ok", true}};
     };
-    handlers.local = [&](const json& item) {
+    handlers.local = [&](const json& item, size_t) {
         return rename_tool::rename_local_variable(item, backend);
     };
 
@@ -472,7 +472,7 @@ TEST_CASE("local items stay sequential and preserve their input order") {
         "return first + second;",
     }));
     rename_tool::RenameBatchHandlers handlers;
-    handlers.local = [&](const json& item) {
+    handlers.local = [&](const json& item, size_t) {
         return rename_tool::rename_local_variable(item, backend);
     };
     const json result = rename_tool::execute_batch({{"batch", {{"local", json::array({
@@ -487,9 +487,78 @@ TEST_CASE("local items stay sequential and preserve their input order") {
     CHECK(result["local"][1]["ok"] == true);
 }
 
+TEST_CASE("valid ambiguous and valid local items produce mixed ordered results") {
+    auto backend = backend_with(pseudocode({
+        "int effect;",
+        "int flyingSpriteInd;",
+        "int animationCase;",
+        "use(vObjTypeFPtr);",
+        "assign(vObjTypeFPtr);",
+        "return vObjTypeFPtr;",
+        "return effect + flyingSpriteInd + animationCase;",
+    }));
+    rename_tool::RenameBatchHandlers handlers;
+    handlers.local = [&](const json& item, size_t) {
+        return rename_tool::rename_local_variable(item, backend);
+    };
+
+    const json result = rename_tool::execute_batch(
+        {{"batch", {{"local", json::array({
+            local_item("effect", "effectRecord"),
+            local_item("flyingSpriteInd", "spawnedFlyingSpriteInd"),
+            local_item("vObjTypeFPtr", "objectFunction"),
+            local_item("animationCase", "selectedAnimationCase"),
+        })}}}},
+        handlers);
+
+    REQUIRE(result["local"].size() == 4);
+    CHECK(result["local"][0]["ok"] == true);
+    CHECK(result["local"][0]["persisted"] == true);
+    CHECK(result["local"][1]["ok"] == true);
+    CHECK(result["local"][1]["persisted"] == true);
+    CHECK(result["local"][2]["ok"] == false);
+    CHECK(std::string(result["local"][2]["error"]).find(
+              "Ambiguous pseudocode local variable name 'vObjTypeFPtr'")
+          != std::string::npos);
+    CHECK(result["local"][3]["ok"] == true);
+    CHECK(result["local"][3]["persisted"] == true);
+    CHECK(rename_tool::contains_identifier(
+        backend.functions.at(0xA3A80), "selectedAnimationCase"));
+}
+
+TEST_CASE("per-item cleanup runs after exceptions and later items continue") {
+    rename_tool::RenameBatchHandlers handlers;
+    std::vector<size_t> handled;
+    std::vector<size_t> cleaned;
+    handlers.local = [&](const json&, size_t index) -> json {
+        handled.push_back(index);
+        if (index == 1) throw std::runtime_error("simulated item failure");
+        return {{"ok", true}, {"persisted", true}};
+    };
+    handlers.after_item = [&](
+            const std::string& category, const json&, size_t index) {
+        if (category == "local") cleaned.push_back(index);
+    };
+
+    const json result = rename_tool::execute_batch(
+        {{"batch", {{"local", json::array({
+            local_item("first", "renamedFirst"),
+            local_item("second", "renamedSecond"),
+            local_item("third", "renamedThird"),
+        })}}}},
+        handlers);
+
+    CHECK(handled == std::vector<size_t>({0, 1, 2}));
+    CHECK(cleaned == std::vector<size_t>({0, 1, 2}));
+    CHECK(result["local"][0]["ok"] == true);
+    CHECK(result["local"][1]["ok"] == false);
+    CHECK(result["local"][1]["error"] == "simulated item failure");
+    CHECK(result["local"][2]["ok"] == true);
+}
+
 TEST_CASE("malformed items and unsupported categories are never ignored") {
     rename_tool::RenameBatchHandlers handlers;
-    handlers.local = [](const json&) { return json{{"ok", true}}; };
+    handlers.local = [](const json&, size_t) { return json{{"ok", true}}; };
 
     const json malformed = rename_tool::execute_batch(
         {{"batch", {{"local", json::array({{{"addr", "0xA3A80"}, {"old", "v17"}}})}}}},

@@ -13,8 +13,9 @@ inline mcp::ToolHandler ida_sync_tool(
     double timeout_sec = -1.0) {
 
     return [handler = std::move(handler), timeout_sec](const json& arguments) -> json {
+        json arguments_copy = arguments;
         return idasync::execute_on_main_thread(
-            [&handler, &arguments]() -> json {
+            [handler, arguments = std::move(arguments_copy)]() -> json {
                 return handler(arguments);
             },
             nullptr, // cancel_flag (TODO: wire from request context)

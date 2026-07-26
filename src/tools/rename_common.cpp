@@ -360,17 +360,45 @@ json execute_batch(const json& params, const RenameBatchHandlers& handlers) {
                 continue;
             }
 
+            json item_result;
             try {
-                json item_result = handler(item);
+                item_result = handler(item, index);
                 if (!item_result.is_object()) {
-                    category_results.push_back(failed_result(
-                        category, item, "Rename handler returned a malformed result"));
-                } else {
-                    category_results.push_back(std::move(item_result));
+                    item_result = failed_result(
+                        category, item,
+                        "Rename handler returned a malformed result");
                 }
             } catch (const std::exception& e) {
-                category_results.push_back(failed_result(category, item, e.what()));
+                item_result = failed_result(category, item, e.what());
+            } catch (...) {
+                item_result = failed_result(
+                    category, item,
+                    "Rename handler threw an unknown exception");
             }
+
+            if (handlers.after_item) {
+                try {
+                    handlers.after_item(category, item, index);
+                } catch (const std::exception& e) {
+                    const std::string cleanup_error =
+                        "Rename item cleanup failed: " + std::string(e.what());
+                    if (item_result.value("ok", false)) {
+                        item_result["ok"] = false;
+                        item_result["error"] = cleanup_error;
+                    } else if (item_result["error"].is_string()) {
+                        item_result["error"] =
+                            item_result["error"].get<std::string>() +
+                            "; " + cleanup_error;
+                    } else {
+                        item_result["error"] = cleanup_error;
+                    }
+                } catch (...) {
+                    item_result["ok"] = false;
+                    item_result["error"] =
+                        "Rename item cleanup failed with an unknown exception";
+                }
+            }
+            category_results.push_back(std::move(item_result));
         }
         result[category] = std::move(category_results);
     }
@@ -481,7 +509,12 @@ json rename_local_variable(const json& item, PseudocodeLocalBackend& backend) {
         return result;
     }
 
+    backend.report_stage("identifier resolution request", old_name);
     const IdentifierLookup target = locate_identifier(document, old_name);
+    backend.report_stage(
+        "identifier resolution complete",
+        "occurrences=" + std::to_string(target.occurrence_count) +
+        " declarations=" + std::to_string(target.declaration_count));
     if (target.status == IdentifierLookupStatus::missing) {
         result["error"] = "Pseudocode local variable not found: '" + old_name + "'";
         return result;
@@ -503,6 +536,8 @@ json rename_local_variable(const json& item, PseudocodeLocalBackend& backend) {
     }
 
     if (old_name == new_name) {
+        backend.report_stage(
+            "persistence verification request", "unchanged identifier");
         PseudocodeDocument reopened;
         if (!backend.reopen_pseudocode(function_address, reopened, error)) {
             result["error"] = "Persistence verification failed: " +
@@ -517,6 +552,7 @@ json rename_local_variable(const json& item, PseudocodeLocalBackend& backend) {
         result["ok"] = true;
         result["persisted"] = true;
         result["verified"] = true;
+        backend.report_stage("persistence verification complete", "verified");
         return result;
     }
 
@@ -547,6 +583,7 @@ json rename_local_variable(const json& item, PseudocodeLocalBackend& backend) {
     result["lvar_changed"] = true;
     result["verified"] = true;
 
+    backend.report_stage("persistence verification request", new_name);
     PseudocodeDocument reopened;
     if (!backend.reopen_pseudocode(function_address, reopened, error)) {
         result["error"] = "Persistence verification failed: " +
@@ -561,6 +598,7 @@ json rename_local_variable(const json& item, PseudocodeLocalBackend& backend) {
 
     result["persisted"] = true;
     result["ok"] = true;
+    backend.report_stage("persistence verification complete", "verified");
     return result;
 }
 

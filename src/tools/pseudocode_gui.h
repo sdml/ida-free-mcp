@@ -14,7 +14,7 @@ namespace pseudocode_gui {
 
 /// Shared lock for every operation that navigates or manipulates IDA's
 /// pseudocode widgets.
-std::mutex& operation_mutex();
+std::timed_mutex& operation_mutex();
 
 struct Snapshot {
     TWidget* widget = nullptr;
@@ -30,6 +30,10 @@ struct Snapshot {
     Snapshot& operator=(Snapshot&& other) noexcept;
 
     void clear();
+    /// Forget retained IDA place clones without freeing them. This is an
+    /// emergency-only fallback when IDA's UI thread is unavailable and their
+    /// thread-affine cleanup cannot be scheduled safely.
+    void abandon();
     std::string text() const;
 };
 
@@ -45,9 +49,11 @@ bool move_cursor(const Snapshot& snapshot,
                  const rename_tool::IdentifierLocation& location,
                  std::string& error);
 
-/// Close and reopen the pseudocode view so persistence can be verified from a
-/// fresh GUI view instead of from the just-edited widget.
-bool reopen(ea_t function_address, Snapshot& snapshot, std::string& error);
+/// Close the current pseudocode view and release its retained cursor places.
+/// The caller must return to IDA's UI loop before navigating or opening
+/// pseudocode again. Hex-Rays can still be tearing down the current view until
+/// the callback that called close_widget() has returned.
+void close_for_reopen(Snapshot& snapshot);
 
 } // namespace pseudocode_gui
 

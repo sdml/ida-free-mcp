@@ -11,6 +11,7 @@
 #include <kernwin.hpp>
 #endif
 
+#include <chrono>
 #include <mutex>
 #include <string>
 
@@ -68,9 +69,17 @@ static json tool_decompile_on_main(const json& params) {
 static json tool_decompile(const json& params) {
     // Take the shared pseudocode gate on the MCP worker, never in an IDA UI
     // callback. Local renaming holds the same gate across several callbacks.
-    std::lock_guard<std::mutex> lock(pseudocode_gui::operation_mutex());
+    std::unique_lock<std::timed_mutex> lock(
+        pseudocode_gui::operation_mutex(), std::defer_lock);
+    if (!lock.try_lock_for(std::chrono::seconds(60))) {
+        throw idasync::IDASyncError(
+            "Timed out waiting for exclusive access to IDA's pseudocode UI");
+    }
+    json params_copy = params;
     return idasync::execute_on_main_thread(
-        [&]() { return tool_decompile_on_main(params); }, nullptr, 60.0);
+        [params = std::move(params_copy)]() {
+            return tool_decompile_on_main(params);
+        }, nullptr, 60.0);
 }
 
 #endif // !IDA_MCP_TESTING

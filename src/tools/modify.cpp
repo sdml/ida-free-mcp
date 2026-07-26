@@ -19,7 +19,9 @@
 #include <kernwin.hpp>
 #endif
 
+#include <chrono>
 #include <cctype>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -279,39 +281,139 @@ static json rename_stack_item(const json& item) {
 }
 
 class IdaFreePseudocodeLocalBackend final
-        : public rename_tool::PseudocodeLocalBackend {
+        : public rename_tool::PseudocodeLocalBackend,
+          public std::enable_shared_from_this<IdaFreePseudocodeLocalBackend> {
 public:
+    IdaFreePseudocodeLocalBackend() {
+        msg("[MCP][rename.local] batch backend constructed\n");
+    }
+
+    ~IdaFreePseudocodeLocalBackend() override {
+        trace("backend destruction");
+        if (!snapshot_.line_places.empty()) {
+            if (is_main_thread()) {
+                snapshot_.clear();
+            } else {
+                msg(
+                    "[MCP][rename.local] UI unavailable during backend destruction; "
+                    "abandoning %llu retained cursor places instead of freeing them "
+                    "from the MCP worker\n",
+                    static_cast<unsigned long long>(snapshot_.line_places.size()));
+                snapshot_.abandon();
+            }
+        }
+    }
+
+    void begin_item(size_t item_index, const json& item) {
+        item_index_ = item_index;
+        input_addr_ = item.value("addr", "");
+        old_name_ = item.value("old", "");
+        new_name_ = item.value("name", "");
+        function_address_ = BADADDR;
+        expected_name_.clear();
+        dialog_message_seen_ = false;
+        trace("item session construction");
+    }
+
+    void finish_item() {
+        if (!usable_) {
+            trace("item cleanup skipped",
+                  "UI dispatch previously timed out or was canceled");
+            return;
+        }
+        trace("item session destruction request");
+        dispatch([](const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
+            self->snapshot_.clear();
+            return json::object();
+        });
+        trace("item session destruction complete");
+    }
+
+    void trace_result(const json& result) const {
+        trace(
+            "result construction",
+            "ok=" + std::string(result.value("ok", false) ? "true" : "false") +
+            " persisted=" +
+            std::string(result.value("persisted", false) ? "true" : "false") +
+            " error=" +
+            (result.contains("error") && result["error"].is_string()
+                 ? result["error"].get<std::string>()
+                 : std::string("<none>")));
+    }
+
+    void trace_exception(const std::string& detail) const {
+        trace("exception", detail);
+    }
+
+    void report_stage(const std::string& stage,
+                      const std::string& detail) override {
+        trace(stage, detail);
+    }
+
     bool find_function(ea_t address, ea_t& function_address,
                        std::string& error) override {
-        bool found = false;
-        run_on_main_thread([&]() {
-            func_t* fn = get_func(address);
-            if (fn == nullptr) {
-                error = "Function not found at " + utils::hex_str(address);
-                return;
+        if (!usable_) {
+            error = "IDA GUI backend is unavailable after a previous "
+                    "main-thread dispatch failure";
+            return false;
+        }
+        trace("function lookup request");
+        const json response = dispatch([address](
+                const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
+            func_t* function = get_func(address);
+            if (function == nullptr) {
+                return json{
+                    {"ok", false},
+                    {"error", "Function not found at " + utils::hex_str(address)},
+                };
             }
-            function_address = fn->start_ea;
-            found = true;
+            self->function_address_ = function->start_ea;
+            return json{
+                {"ok", true},
+                {"addr", utils::hex_str(function->start_ea)},
+            };
         });
-        return found;
+        if (!response.value("ok", false)) {
+            error = response.value("error", "Function not found");
+            trace("function lookup failed", error);
+            return false;
+        }
+        function_address = function_address_;
+        trace("function lookup complete", utils::hex_str(function_address));
+        return true;
     }
 
     bool is_valid_identifier(const std::string& name) override {
-        bool valid = false;
-        run_on_main_thread([&]() { valid = is_ident(name.c_str()); });
+        trace("identifier validation request");
+        const json response = dispatch([name](
+                const std::shared_ptr<IdaFreePseudocodeLocalBackend>&) {
+            return json{{"valid", is_ident(name.c_str())}};
+        });
+        const bool valid = response.value("valid", false);
+        trace("identifier validation complete", valid ? "valid" : "invalid");
         return valid;
     }
 
     bool open_pseudocode(ea_t function_address,
                          rename_tool::PseudocodeDocument& document,
                          std::string& error) override {
-        bool opened = false;
-        run_on_main_thread([&]() {
-            opened = pseudocode_gui::open(function_address, snapshot_, error);
+        trace("pseudocode open request");
+        const json response = dispatch([function_address](
+                const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
+            std::string open_error;
+            const bool opened = pseudocode_gui::open(
+                function_address, self->snapshot_, open_error);
+            return json{{"ok", opened}, {"error", open_error}};
         });
-        if (!opened) return false;
+        if (!response.value("ok", false)) {
+            error = response.value("error", "Pseudocode generation failed");
+            trace("pseudocode open failed", error);
+            return false;
+        }
         function_address_ = function_address;
         document = snapshot_.document;
+        trace("pseudocode open complete",
+              std::to_string(document.lines.size()) + " lines");
         return true;
     }
 
@@ -319,54 +421,80 @@ public:
             const rename_tool::IdentifierLocation& location,
             const std::string& name) override {
         const std::string old_name = identifier_at(snapshot_.document, location);
+        trace("rename submission request",
+              "line=" + std::to_string(location.line + 1) +
+              " column=" + std::to_string(location.column + 1));
         rename_tool::RenameSubmitResult result = invoke_rename_on_main(location, name);
         if (result.status != rename_tool::RenameSubmitStatus::action_unavailable
             && result.status != rename_tool::RenameSubmitStatus::dialog_not_found) {
+            trace("rename submission complete", result.error);
             return result;
         }
 
         // IDA processes at most one process_ui_action() per UI request. Keep
         // pseudocode reactivation and the retry in separate main-thread
         // requests so hx:GenPseudo can never consume hx:Rename's request.
-        std::string error;
-        bool reopened = false;
-        run_on_main_thread([&]() {
-            reopened = pseudocode_gui::open(function_address_, snapshot_, error);
+        trace("rename action retry reactivation request", result.error);
+        const ea_t function_address = function_address_;
+        const json reactivated = dispatch([function_address](
+                const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
+            std::string error;
+            const bool opened = pseudocode_gui::open(
+                function_address, self->snapshot_, error);
+            return json{{"ok", opened}, {"error", error}};
         });
-        if (!reopened) {
-            result.error += "; pseudocode reactivation failed: " + error;
+        if (!reactivated.value("ok", false)) {
+            result.error += "; pseudocode reactivation failed: " +
+                reactivated.value("error", std::string("unknown error"));
+            trace("rename action retry reactivation failed", result.error);
             return result;
         }
         const rename_tool::IdentifierLookup relocated =
             rename_tool::locate_identifier(snapshot_.document, old_name);
         if (relocated.status != rename_tool::IdentifierLookupStatus::found) {
             result.error += "; declaration could not be relocated after reactivation";
+            trace("rename action retry relocation failed", result.error);
             return result;
         }
-        return invoke_rename_on_main(relocated.location, name);
+        result = invoke_rename_on_main(relocated.location, name);
+        trace("rename submission retry complete", result.error);
+        return result;
     }
 
     bool wait_for_refresh(rename_tool::PseudocodeDocument& document,
                           std::string& error) override {
-        bool refreshed = false;
-        run_on_main_thread([&]() {
-            for (int attempt = 0; attempt < 4; ++attempt) {
-                if (!pseudocode_gui::refresh(snapshot_, error)) return;
-                if (rename_tool::contains_identifier(snapshot_.document, expected_name_)) {
-                    refreshed = true;
-                    return;
-                }
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            trace("refresh request", "attempt=" + std::to_string(attempt + 1));
+            const json response = dispatch([](
+                    const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
+                std::string refresh_error;
+                const bool refreshed = pseudocode_gui::refresh(
+                    self->snapshot_, refresh_error);
+                return json{{"ok", refreshed}, {"error", refresh_error}};
+            });
+            if (!response.value("ok", false)) {
+                error = response.value(
+                    "error", std::string("Pseudocode refresh timeout"));
+                trace("refresh failed", error);
+                return false;
             }
-            if (dialog_message_seen_) {
-                error = "Pseudocode rename dialog rejected the name '" +
-                    expected_name_ + "'";
-            } else {
-                error = "Pseudocode refresh timeout: requested identifier '" +
-                    expected_name_ + "' did not appear";
+            if (rename_tool::contains_identifier(
+                    snapshot_.document, expected_name_)) {
+                document = snapshot_.document;
+                trace("refresh complete",
+                      "attempt=" + std::to_string(attempt + 1));
+                return true;
             }
-        });
-        if (refreshed) document = snapshot_.document;
-        return refreshed;
+        }
+        if (dialog_message_seen_) {
+            error = "Pseudocode rename dialog rejected the name '" +
+                expected_name_ + "'";
+        } else {
+            error = "Pseudocode refresh timeout: requested identifier '" +
+                expected_name_ + "' did not appear";
+        }
+        trace("refresh failed", error);
+        return false;
     }
 
     bool reopen_pseudocode(ea_t function_address,
@@ -376,33 +504,77 @@ public:
             error = "Function changed before pseudocode persistence verification";
             return false;
         }
-        bool reopened = false;
-        run_on_main_thread([&]() {
-            reopened = pseudocode_gui::reopen(function_address, snapshot_, error);
+        // Closing a Hex-Rays widget and navigating immediately from the same
+        // UI callback leaves its current-view context in teardown. Always
+        // return to the UI loop after close_widget() before jumpto()/F5.
+        trace("pseudocode close request");
+        dispatch([](const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
+            pseudocode_gui::close_for_reopen(self->snapshot_);
+            return json::object();
         });
-        if (!reopened) return false;
+        trace("pseudocode close complete");
+
+        trace("pseudocode reopen request");
+        const json response = dispatch([function_address](
+                const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
+            std::string reopen_error;
+            const bool opened = pseudocode_gui::open(
+                function_address, self->snapshot_, reopen_error);
+            return json{{"ok", opened}, {"error", reopen_error}};
+        });
+        if (!response.value("ok", false)) {
+            error = "Could not reopen pseudocode: " +
+                response.value("error", std::string("unknown error"));
+            trace("pseudocode reopen failed", error);
+            return false;
+        }
         document = snapshot_.document;
+        trace("pseudocode reopen complete",
+              std::to_string(document.lines.size()) + " lines");
         return true;
     }
 
 private:
-    template <typename Function>
-    static void run_on_main_thread(Function&& function) {
-        idasync::execute_on_main_thread(
-            [&]() -> json {
-                function();
-                return json::object();
-            },
-            nullptr,
-            60.0);
+    using MainOperation = std::function<json(
+        const std::shared_ptr<IdaFreePseudocodeLocalBackend>&)>;
+
+    json dispatch(MainOperation operation) {
+        const std::shared_ptr<IdaFreePseudocodeLocalBackend> self =
+            shared_from_this();
+        try {
+            return idasync::execute_on_main_thread(
+                [self, operation = std::move(operation)]() {
+                    return operation(self);
+                },
+                nullptr,
+                60.0);
+        } catch (const idasync::IDASyncError& exception) {
+            usable_ = false;
+            trace("UI dispatch failed", exception.what());
+            throw;
+        }
     }
 
     rename_tool::RenameSubmitResult invoke_rename_on_main(
             const rename_tool::IdentifierLocation& location,
             const std::string& name) {
-        rename_tool::RenameSubmitResult result;
-        run_on_main_thread([&]() { result = invoke_rename_ui(location, name); });
-        return result;
+        const json response = dispatch([location, name](
+                const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
+            const rename_tool::RenameSubmitResult result =
+                self->invoke_rename_ui(location, name);
+            return json{
+                {"status", static_cast<int>(result.status)},
+                {"error", result.error},
+            };
+        });
+        return {
+            static_cast<rename_tool::RenameSubmitStatus>(
+                response.value(
+                    "status",
+                    static_cast<int>(
+                        rename_tool::RenameSubmitStatus::action_unavailable))),
+            response.value("error", std::string()),
+        };
     }
 
     rename_tool::RenameSubmitResult invoke_rename_ui(
@@ -466,37 +638,101 @@ private:
         return line.substr(location.column, end - location.column);
     }
 
+    void trace(const std::string& stage,
+               const std::string& detail = {}) const {
+        msg(
+            "[MCP][rename.local][item=%llu][addr=%s][%s -> %s] %s%s%s\n",
+            static_cast<unsigned long long>(item_index_),
+            input_addr_.empty() ? "<unset>" : input_addr_.c_str(),
+            old_name_.empty() ? "<unset>" : old_name_.c_str(),
+            new_name_.empty() ? "<unset>" : new_name_.c_str(),
+            stage.c_str(),
+            detail.empty() ? "" : ": ",
+            detail.c_str());
+    }
+
     ea_t function_address_ = BADADDR;
     std::string expected_name_;
     bool dialog_message_seen_ = false;
+    bool usable_ = true;
+    size_t item_index_ = 0;
+    std::string input_addr_;
+    std::string old_name_;
+    std::string new_name_;
     pseudocode_gui::Snapshot snapshot_;
 };
 
 static json tool_rename(const json& params) {
+    const auto batch = params.find("batch");
+    const bool has_local =
+        batch != params.end() && batch->is_object()
+        && batch->contains("local") && !(*batch)["local"].is_null();
+    std::unique_lock<std::timed_mutex> local_operation_lock(
+        pseudocode_gui::operation_mutex(), std::defer_lock);
+    std::shared_ptr<IdaFreePseudocodeLocalBackend> local_backend;
+    if (has_local) {
+        // Hold the GUI gate for the complete local category so a decompile
+        // request cannot interleave with the multi-turn rename state machine.
+        if (!local_operation_lock.try_lock_for(std::chrono::seconds(60))) {
+            throw idasync::IDASyncError(
+                "Timed out waiting for exclusive access to IDA's pseudocode UI");
+        }
+        local_backend = std::make_shared<IdaFreePseudocodeLocalBackend>();
+    }
+
     rename_tool::RenameBatchHandlers handlers;
-    handlers.func = [](const json& item) {
+    handlers.func = [](const json& item, size_t) {
+        json item_copy = item;
         return idasync::execute_on_main_thread(
-            [&]() { return rename_function_item(item); }, nullptr, 30.0);
+            [item = std::move(item_copy)]() {
+                return rename_function_item(item);
+            }, nullptr, 30.0);
     };
-    handlers.data = [](const json& item) {
+    handlers.data = [](const json& item, size_t) {
+        json item_copy = item;
         return idasync::execute_on_main_thread(
-            [&]() { return rename_data_item(item); }, nullptr, 30.0);
+            [item = std::move(item_copy)]() {
+                return rename_data_item(item);
+            }, nullptr, 30.0);
     };
-    handlers.struct_member = [](const json& item) {
+    handlers.struct_member = [](const json& item, size_t) {
+        json item_copy = item;
         return idasync::execute_on_main_thread(
-            [&]() { return rename_struct_member_item(item); }, nullptr, 30.0);
+            [item = std::move(item_copy)]() {
+                return rename_struct_member_item(item);
+            }, nullptr, 30.0);
     };
-    handlers.stack = [](const json& item) {
+    handlers.stack = [](const json& item, size_t) {
+        json item_copy = item;
         return idasync::execute_on_main_thread(
-            [&]() { return rename_stack_item(item); }, nullptr, 30.0);
+            [item = std::move(item_copy)]() {
+                return rename_stack_item(item);
+            }, nullptr, 30.0);
     };
-    handlers.local = [&](const json& item) {
-        // Acquire the UI-operation gate on the MCP worker. No callback on
-        // IDA's main thread may block on this mutex, otherwise a concurrent
-        // decompile request could deadlock the multi-request rename sequence.
-        std::lock_guard<std::mutex> lock(pseudocode_gui::operation_mutex());
-        IdaFreePseudocodeLocalBackend backend;
-        return rename_tool::rename_local_variable(item, backend);
+    handlers.local = [local_backend](const json& item, size_t index) {
+        if (local_backend == nullptr) {
+            throw std::runtime_error(
+                "IDA Free pseudocode local backend was not initialized");
+        }
+        local_backend->begin_item(index, item);
+        try {
+            json result =
+                rename_tool::rename_local_variable(item, *local_backend);
+            local_backend->trace_result(result);
+            return result;
+        } catch (const std::exception& exception) {
+            local_backend->trace_exception(exception.what());
+            throw;
+        } catch (...) {
+            local_backend->trace_exception("unknown exception");
+            throw;
+        }
+    };
+    handlers.after_item =
+        [local_backend](const std::string& category, const json&, size_t) {
+            if (category == "local" && local_backend != nullptr) {
+                local_backend->finish_item();
+            }
     };
     return rename_tool::execute_batch(params, handlers);
 }

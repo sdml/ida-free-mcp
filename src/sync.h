@@ -37,11 +37,26 @@ double get_tool_timeout_seconds();
 
 /// Execute a function on IDA's main thread using execute_sync(MFF_WRITE).
 /// Blocks until completion or timeout.
-/// cancel_flag: if non-null and set to true, throws CancelledError.
+/// The callable and everything it captures must remain valid independently of
+/// the waiting worker. A timed-out request may already be executing in IDA and
+/// is therefore allowed to finish after this function returns an error.
 json execute_on_main_thread(
     std::function<json()> func,
     std::shared_ptr<std::atomic<bool>> cancel_flag = nullptr,
     double timeout_sec = -1.0 // -1 means use default
 );
+
+#ifdef IDA_MCP_TESTING
+using TestMainThreadScheduler =
+    std::function<int(std::function<void()> callback)>;
+using TestMainThreadCanceler = std::function<bool(int request_id)>;
+
+/// Exercise the production timeout/wait contract with an injected scheduler.
+json execute_on_main_thread_for_test(
+    std::function<json()> func,
+    TestMainThreadScheduler scheduler,
+    TestMainThreadCanceler canceler,
+    double timeout_sec);
+#endif
 
 } // namespace idasync
