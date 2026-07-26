@@ -49,6 +49,12 @@ bool move_cursor(const Snapshot& snapshot,
                  const rename_tool::IdentifierLocation& location,
                  std::string& error);
 
+/// Put the pseudocode cursor on an exact zero-based visible line and column.
+bool move_cursor(const Snapshot& snapshot,
+                 size_t line,
+                 size_t column,
+                 std::string& error);
+
 /// Close the current pseudocode view and release its retained cursor places.
 /// The caller must return to IDA's UI loop before navigating or opening
 /// pseudocode again. Hex-Rays can still be tearing down the current view until

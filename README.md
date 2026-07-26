@@ -89,13 +89,13 @@ IDA Plugin (plugin.cpp)
        └─ McpHttpServer (server.h)    ← HTTP routes, CORS, SSE
 ```
 
-All IDA SDK and widget operations are marshalled to IDA's main thread with heap-owned `execute_sync(MFF_WRITE | MFF_NOWAIT)` requests. The MCP worker can therefore enforce a timeout even when IDA's UI thread is unavailable; queued requests are canceled, while callbacks that already started retain their captured state until they finish. Most tools wrap the entire handler. `decompile` and pseudocode-local `rename` keep orchestration on the MCP worker and schedule individual UI stages on the main thread so each `process_ui_action` runs in a separate UI request.
+All IDA SDK and widget operations are marshalled to IDA's main thread with heap-owned `execute_sync(MFF_WRITE | MFF_NOWAIT)` requests. The MCP worker can therefore enforce a timeout even when IDA's UI thread is unavailable; queued requests are canceled, while callbacks that already started retain their captured state until they finish. Most tools wrap the entire handler. `decompile`, `pseudocode_area`, and pseudocode-local `rename` keep orchestration on the MCP worker and schedule individual UI stages on the main thread so each `process_ui_action` runs in a separate UI request.
 
 **Transports:** Streamable HTTP (`POST /mcp`) and SSE (`GET /sse`).
 
 ## Tools & Resources
 
-**36 tools** organized into 7 groups. Pure validation and batch orchestration may run on an MCP worker; every operation that touches IDA state or widgets runs on IDA's main thread.
+**37 tools** organized into 7 groups. Pure validation and batch orchestration may run on an MCP worker; every operation that touches IDA state or widgets runs on IDA's main thread.
 
 | Group | Tools |
 |---|---|
@@ -105,11 +105,30 @@ All IDA SDK and widget operations are marshalled to IDA's main thread with heap-
 | **Modify** | `set_comments`, `rename`, `patch_asm`, `define_func`, `define_code`, `undefine` |
 | **Types** | `declare_type`, `read_struct`, `search_structs`, `set_type` |
 | **Stack** | `stack_frame`, `declare_stack`, `delete_stack` |
-| **Pseudocode GUI** | `decompile`, `debug_mode` |
+| **Pseudocode GUI** | `decompile`, `pseudocode_area`, `debug_mode` |
 
 `decompile` uses the IDA Free GUI action `hx:GenPseudo` and reads the custom pseudocode viewer. It does not initialize or call the programmatic Hex-Rays SDK interface.
 
-### Renaming structure fields and pseudocode locals in IDA Free
+### Renaming enums, structure fields, and pseudocode locals in IDA Free
+
+Named enum types can be renamed through IDA's ordinary persistent type system:
+
+```json
+{
+  "batch": {
+    "enum": [
+      {
+        "old": "OldDirection",
+        "name": "Direction"
+      }
+    ]
+  }
+}
+```
+
+The operation accepts enum types only, rejects invalid identifiers and collisions with any
+existing named type, and verifies the rename by reloading the enum under the new name and
+checking its stable type ID.
 
 The unified `rename` tool can persistently rename a direct member of a named structure or union
 through IDA's ordinary type system. This operation does not require the Hex-Rays SDK:
@@ -154,6 +173,37 @@ For each local item, the plugin serializes access to IDA's UI, opens the functio
 One batch uses a single GUI backend and processes local items sequentially. Every item gets independent open, resolution, submit, refresh, reopen, verification, result, and cleanup stages. An ambiguous or missing name is a per-item error and does not prevent later items from running. A main-thread timeout marks the GUI session unusable, so later items fail without queuing more work behind a stalled UI. Diagnostic stage messages are written to IDA's output window with the batch item index, address, and requested rename.
 
 This backend depends on the interactive pseudocode and Rename actions bundled with IDA Free 9.3. It intentionally does not expose SDK-only decompiler comments, local-variable tables, locators, type editing, or other programmatic decompiler facilities. GUI operations are sequential and a local batch is not atomic. A timeout can bound the MCP response and safely cancel queued work, but it cannot interrupt an IDA callback that has already started; if IDA itself is stuck inside that callback, the application may still require manual recovery.
+
+### Expanding and collapsing pseudocode
+
+`pseudocode_area` controls IDA Free's registered pseudocode GUI actions without using the
+Hex-Rays SDK. It can expand or collapse the ctree item at a visible one-based line and column,
+or the function's declarations section:
+
+```json
+{
+  "items": [
+    {
+      "addr": "0xA3A80",
+      "action": "expand",
+      "scope": "item",
+      "line": 42,
+      "column": 3
+    },
+    {
+      "addr": "0xA3A80",
+      "action": "expand",
+      "scope": "declarations"
+    }
+  ]
+}
+```
+
+Operations are serialized with decompilation and local renaming, processed sequentially, and
+verified by rereading the visible pseudocode after the action. Successful results contain the
+complete refreshed pseudocode plus before/after line counts. A line number always refers to the
+currently visible pseudocode returned by the most recent `decompile` or `pseudocode_area` call;
+folding an earlier item can therefore change line numbers for later requests.
 
 **11 MCP resources** for read access to IDA state: `ida://idb/metadata`, `ida://idb/segments`, `ida://idb/entrypoints`, `ida://cursor`, `ida://selection`, `ida://types`, `ida://structs`, `ida://struct/{name}`, `ida://import/{name}`, `ida://export/{name}`, `ida://xrefs/from/{addr}`.
 

@@ -250,21 +250,28 @@ bool refresh(Snapshot& snapshot, std::string& error) {
 bool move_cursor(const Snapshot& snapshot,
                  const rename_tool::IdentifierLocation& location,
                  std::string& error) {
+    return move_cursor(snapshot, location.line, location.column, error);
+}
+
+bool move_cursor(const Snapshot& snapshot,
+                 size_t line,
+                 size_t column,
+                 std::string& error) {
     if (!is_pseudocode_widget(snapshot.widget)) {
-        error = "Pseudocode widget disappeared before rename";
+        error = "Pseudocode widget disappeared before the requested action";
         return false;
     }
-    if (location.line >= snapshot.line_places.size()) {
-        error = "Pseudocode declaration cursor location is out of range";
+    if (line >= snapshot.line_places.size()) {
+        error = "Pseudocode cursor line is out of range";
         return false;
     }
 
     activate_widget(snapshot.widget, true);
     if (!jumpto(snapshot.widget,
-                snapshot.line_places[location.line],
-                static_cast<int>(location.column),
+                snapshot.line_places[line],
+                static_cast<int>(column),
                 0)) {
-        error = "Could not move the pseudocode cursor to the local declaration";
+        error = "Could not move the pseudocode cursor";
         return false;
     }
     return true;

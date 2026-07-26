@@ -74,7 +74,7 @@ static json tool_set_comments(const json& params) {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// rename (functions, globals, UDT members, frame members, and pseudocode locals)
+// rename (functions, globals, enums, UDT members, frame members, and pseudocode locals)
 // ═══════════════════════════════════════════════════════════════════
 
 static json rename_function_item(const json& item) {
@@ -150,6 +150,74 @@ static std::string describe_tinfo_error(tinfo_code_t code) {
                 : std::string("unknown type-system error");
         }
     }
+}
+
+static json rename_enum_item(const json& item) {
+    const std::string old_name = item.value("old", "");
+    const std::string new_name = item.value("name", "");
+    json result = {
+        {"old", old_name},
+        {"name", new_name},
+        {"ok", false},
+        {"backend", "ida_type_system"},
+        {"enum_changed", false},
+        {"persisted", false},
+        {"verified", false},
+        {"error", nullptr},
+    };
+
+    if (!rename_tool::is_valid_identifier(new_name) || !is_ident(new_name.c_str())) {
+        result["error"] = "Invalid enum type identifier: '" + new_name + "'";
+        return result;
+    }
+
+    const tid_t old_tid = get_named_type_tid(old_name.c_str());
+    if (old_tid == BADADDR) {
+        result["error"] = "Named enum type not found: " + old_name;
+        return result;
+    }
+
+    tinfo_t enum_tif;
+    if (!enum_tif.get_type_by_tid(old_tid) || !enum_tif.is_enum()) {
+        result["error"] = "Named type is not an enum: " + old_name;
+        return result;
+    }
+    result["tid"] = utils::hex_str(old_tid);
+
+    const tid_t collision_tid = get_named_type_tid(new_name.c_str());
+    if (old_name != new_name && collision_tid != BADADDR) {
+        result["error"] = "Enum type name collision: '" + new_name +
+            "' is already used by a named type";
+        return result;
+    }
+
+    if (old_name != new_name) {
+        const tinfo_code_t code = enum_tif.rename_type(new_name.c_str());
+        if (code != TERR_OK) {
+            result["error"] = "Enum type rename failed: " +
+                describe_tinfo_error(code) + " (code " + std::to_string(code) + ")";
+            return result;
+        }
+        result["enum_changed"] = true;
+    }
+
+    // rename_type() saves attached local-type-library types immediately.
+    // Reload by the requested name and compare the stable TID so success does
+    // not depend on the mutated in-memory tinfo_t.
+    const tid_t verified_tid = get_named_type_tid(new_name.c_str());
+    tinfo_t verified_tif;
+    if (verified_tid != old_tid
+        || !verified_tif.get_type_by_tid(verified_tid)
+        || !verified_tif.is_enum()
+        || (old_name != new_name && get_named_type_tid(old_name.c_str()) != BADADDR)) {
+        result["error"] = "Enum type persistence verification failed";
+        return result;
+    }
+
+    result["persisted"] = true;
+    result["verified"] = true;
+    result["ok"] = true;
+    return result;
 }
 
 static json rename_struct_member_item(const json& item) {
@@ -695,6 +763,13 @@ static json tool_rename(const json& params) {
                 return rename_data_item(item);
             }, nullptr, 30.0);
     };
+    handlers.enum_type = [](const json& item, size_t) {
+        json item_copy = item;
+        return idasync::execute_on_main_thread(
+            [item = std::move(item_copy)]() {
+                return rename_enum_item(item);
+            }, nullptr, 30.0);
+    };
     handlers.struct_member = [](const json& item, size_t) {
         json item_copy = item;
         return idasync::execute_on_main_thread(
@@ -975,9 +1050,10 @@ void register_modify_tools(McpProtocol& mcp) {
 
     mcp.register_tool(
         {"rename",
-         "Unified IDA Free rename operation for functions, globals/data, structure or union "
-         "members, stack-frame members, and persistent pseudocode local variables. batch.struct "
-         "uses IDA's persistent type-system API. batch.local drives IDA Free's interactive "
+         "Unified IDA Free rename operation for functions, globals/data, named enum types, "
+         "structure or union members, stack-frame members, and persistent pseudocode local "
+         "variables. batch.enum and batch.struct use IDA's persistent type-system API. "
+         "batch.local drives IDA Free's interactive "
          "pseudocode Rename action and verifies the new name after closing and reopening the view. "
          "batch.stack changes only the IDA stack-frame member; it never substitutes for a local rename.",
          rename_tool::input_schema()},

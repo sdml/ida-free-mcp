@@ -224,15 +224,16 @@ TEST_CASE("identifier validation rejects malformed names and language keywords")
 
 TEST_SUITE("IDA Free pseudocode local renames") {
 
-TEST_CASE("schema exposes all five operations and describes their backends") {
+TEST_CASE("schema exposes all six operations and describes their backends") {
     const json schema = rename_tool::input_schema();
     const json& properties = schema["properties"]["batch"]["properties"];
     CHECK(properties.contains("func"));
     CHECK(properties.contains("data"));
+    CHECK(properties.contains("enum"));
     CHECK(properties.contains("struct"));
     CHECK(properties.contains("stack"));
     CHECK(properties.contains("local"));
-    CHECK(properties.size() == 5);
+    CHECK(properties.size() == 6);
     CHECK(schema["properties"]["batch"]["additionalProperties"] == false);
 
     const json& local_object = properties["local"]["anyOf"][1];
@@ -245,6 +246,12 @@ TEST_CASE("schema exposes all five operations and describes their backends") {
     CHECK(struct_object["required"] == json::array({"struct", "old", "name"}));
     CHECK(struct_object["additionalProperties"] == false);
     CHECK(std::string(properties["struct"]["description"]).find("structure/union")
+          != std::string::npos);
+
+    const json& enum_object = properties["enum"]["anyOf"][1];
+    CHECK(enum_object["required"] == json::array({"old", "name"}));
+    CHECK(enum_object["additionalProperties"] == false);
+    CHECK(std::string(properties["enum"]["description"]).find("enum-type")
           != std::string::npos);
 }
 
@@ -410,13 +417,14 @@ TEST_CASE("GUI failure modes have explicit results") {
 
 TEST_SUITE("unified rename batches") {
 
-TEST_CASE("mixed function data struct stack and local batch dispatches every operation") {
+TEST_CASE("mixed function data enum struct stack and local batch dispatches every operation") {
     auto backend = backend_with(pseudocode({
         "int baseSideSpeeda;",
         "baseSideSpeeda = baseSideSpeed;",
     }));
     int function_calls = 0;
     int data_calls = 0;
+    int enum_calls = 0;
     int struct_calls = 0;
     int stack_calls = 0;
     rename_tool::RenameBatchHandlers handlers;
@@ -427,6 +435,11 @@ TEST_CASE("mixed function data struct stack and local batch dispatches every ope
     handlers.data = [&](const json& item, size_t) {
         ++data_calls;
         return json{{"old", item["old"]}, {"new", item["new"]}, {"ok", true}};
+    };
+    handlers.enum_type = [&](const json& item, size_t) {
+        ++enum_calls;
+        return json{{"old", item["old"]}, {"name", item["name"]},
+                    {"ok", true}, {"persisted", true}};
     };
     handlers.struct_member = [&](const json& item, size_t) {
         ++struct_calls;
@@ -445,6 +458,7 @@ TEST_CASE("mixed function data struct stack and local batch dispatches every ope
     const json params = {{"batch", {
         {"func", {{"addr", "0x401000"}, {"name", "renamed_func"}}},
         {"data", json::array({{{"old", "global_1"}, {"new", "renamed_global"}}})},
+        {"enum", {{"old", "WeaponMode"}, {"name", "ProjectileMode"}}},
         {"struct", {{"struct", "WeaponInfo"}, {"old", "field_4"},
                     {"name", "damage"}}},
         {"stack", {{"addr", "0xA3A80"}, {"old", "var_8"}, {"name", "saved_value"}}},
@@ -455,10 +469,12 @@ TEST_CASE("mixed function data struct stack and local batch dispatches every ope
 
     CHECK(function_calls == 1);
     CHECK(data_calls == 1);
+    CHECK(enum_calls == 1);
     CHECK(struct_calls == 1);
     CHECK(stack_calls == 1);
     CHECK(result["func"][0]["ok"] == true);
     CHECK(result["data"][0]["ok"] == true);
+    CHECK(result["enum"][0]["ok"] == true);
     CHECK(result["struct"][0]["ok"] == true);
     CHECK(result["stack"][0]["ok"] == true);
     CHECK_FALSE(result["stack"][0].contains("decompiler"));

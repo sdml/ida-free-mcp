@@ -41,6 +41,7 @@ if(BUILD_PLUGIN)
         src/tools/memory.cpp
         src/tools/modify.cpp
         src/tools/pseudocode_gui.cpp
+        src/tools/pseudocode_area_common.cpp
         src/tools/rename_common.cpp
         src/tools/types.cpp
         src/tools/stack.cpp
@@ -121,6 +122,7 @@ if(BUILD_TESTS)
         tests/test_main.cpp
         tests/test_jsonrpc.cpp
         tests/test_rename.cpp
+        tests/test_pseudocode_area.cpp
         tests/test_server.cpp
         tests/test_sync.cpp
         tests/test_utils.cpp
@@ -130,6 +132,7 @@ if(BUILD_TESTS)
         src/server.cpp
         src/sync.cpp
         src/tools/rename_common.cpp
+        src/tools/pseudocode_area_common.cpp
         src/utils.cpp
     )
 

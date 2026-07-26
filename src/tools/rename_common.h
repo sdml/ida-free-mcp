@@ -77,6 +77,7 @@ using RenameItemCleanup = std::function<void(
 struct RenameBatchHandlers {
     RenameItemHandler func;
     RenameItemHandler data;
+    RenameItemHandler enum_type;
     RenameItemHandler struct_member;
     RenameItemHandler stack;
     RenameItemHandler local;

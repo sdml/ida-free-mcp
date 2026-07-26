@@ -10,13 +10,14 @@
 namespace rename_tool {
 namespace {
 
-const std::array<const char*, 5> category_order = {
-    "func", "data", "struct", "stack", "local",
+const std::array<const char*, 6> category_order = {
+    "func", "data", "enum", "struct", "stack", "local",
 };
 
 const std::unordered_map<std::string, std::vector<std::string>> required_fields = {
     {"func", {"addr", "name"}},
     {"data", {"old", "new"}},
+    {"enum", {"old", "name"}},
     {"struct", {"struct", "old", "name"}},
     {"stack", {"addr", "old", "name"}},
     {"local", {"addr", "old", "name"}},
@@ -201,6 +202,9 @@ json base_result(const std::string& category, const json& item) {
     } else if (category == "data") {
         copy_string("old");
         copy_string("new");
+    } else if (category == "enum") {
+        copy_string("old");
+        copy_string("name");
     } else if (category == "struct") {
         copy_string("struct");
         copy_string("old");
@@ -211,7 +215,12 @@ json base_result(const std::string& category, const json& item) {
         copy_string("name");
     }
 
-    if (category == "local") {
+    if (category == "enum") {
+        result["backend"] = "ida_type_system";
+        result["enum_changed"] = false;
+        result["persisted"] = false;
+        result["verified"] = false;
+    } else if (category == "local") {
         result["backend"] = "ida_free_gui";
         result["lvar_changed"] = false;
         result["persisted"] = false;
@@ -231,6 +240,7 @@ const RenameItemHandler& handler_for(const RenameBatchHandlers& handlers,
                                      const std::string& category) {
     if (category == "func") return handlers.func;
     if (category == "data") return handlers.data;
+    if (category == "enum") return handlers.enum_type;
     if (category == "struct") return handlers.struct_member;
     if (category == "stack") return handlers.stack;
     return handlers.local;
@@ -611,6 +621,10 @@ json input_schema() {
         {"old", "Current global/data name"},
         {"new", "New global/data name"},
     });
+    const json enum_item = object_schema({
+        {"old", "Current named enum type"},
+        {"name", "New enum type name"},
+    });
     const json struct_item = object_schema({
         {"struct", "Named structure or union type"},
         {"old", "Current direct member name"},
@@ -636,6 +650,8 @@ json input_schema() {
                 {"properties", {
                     {"func", category_schema(func_item, "Function rename operation(s)")},
                     {"data", category_schema(data_item, "Global/data rename operation(s)")},
+                    {"enum", category_schema(
+                        enum_item, "Persistent named enum-type rename operation(s)")},
                     {"struct", category_schema(
                         struct_item, "Persistent structure/union member rename operation(s)")},
                     {"stack", category_schema(
