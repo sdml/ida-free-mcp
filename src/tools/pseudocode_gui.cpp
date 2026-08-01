@@ -244,10 +244,18 @@ bool read_widget(TWidget* widget, Snapshot& output, std::string& error) {
 }
 
 bool snapshot_matches_function(const Snapshot& snapshot, ea_t function_address) {
-    const ea_t screen_address = get_screen_ea();
-    func_t* screen_function = get_func(screen_address);
-    if (screen_function != nullptr && screen_function->start_ea == function_address) {
-        return true;
+    // get_screen_ea() is global UI state. It may already reflect the target
+    // disassembly address while an older pseudocode tab is still visible, so
+    // use it only when this snapshot's viewer is actually current.
+    TWidget* current = get_current_widget();
+    TWidget* viewer = get_current_viewer();
+    if (current == snapshot.widget || viewer == snapshot.widget) {
+        const ea_t screen_address = get_screen_ea();
+        func_t* screen_function = get_func(screen_address);
+        if (screen_function != nullptr
+            && screen_function->start_ea == function_address) {
+            return true;
+        }
     }
 
     qstring function_name;
@@ -263,6 +271,61 @@ bool ensure_lifecycle_hook(std::string& error) {
         return false;
     }
     g_lifecycle_hooked = true;
+    return true;
+}
+
+bool pseudocode_teardown_pending() {
+    std::lock_guard<std::mutex> lock(g_close_state_mutex);
+    return g_active_close != nullptr;
+}
+
+bool try_reuse_pseudocode(ea_t function_address,
+                          Snapshot& snapshot,
+                          std::string& error) {
+    if (pseudocode_teardown_pending()) {
+        error = "Cannot reuse pseudocode while a widget teardown is pending";
+        return false;
+    }
+
+    TWidget* widget = current_pseudocode_widget();
+    if (widget == nullptr) return false;
+
+    activate_widget(widget, true);
+
+    Snapshot candidate;
+    std::string read_error;
+    if (read_widget(widget, candidate, read_error)
+        && snapshot_matches_function(candidate, function_address)) {
+        msg(
+            "[MCP][pseudocode.open] reused %s at %s\n",
+            candidate.widget_name.empty()
+                ? "<unnamed pseudocode widget>"
+                : candidate.widget_name.c_str(),
+            utils::hex_str(function_address).c_str());
+        snapshot = std::move(candidate);
+        return true;
+    }
+
+    // A live pseudocode viewer is an ea_t-capable navigation target. This is
+    // safe only while no tracked close is pending; the lifecycle gate keeps
+    // MCP operations from interleaving with close/reopen verification.
+    const int jump_flags = UIJMP_ACTIVATE | UIJMP_DONTPUSH | UIJMP_ANYVIEW;
+    if (!jumpto(function_address, -1, jump_flags)) return false;
+
+    Snapshot navigated;
+    read_error.clear();
+    if (!read_widget(widget, navigated, read_error)
+        || !snapshot_matches_function(navigated, function_address)) {
+        return false;
+    }
+
+    msg(
+        "[MCP][pseudocode.open] navigated existing %s to %s\n",
+        navigated.widget_name.empty()
+            ? "<unnamed pseudocode widget>"
+            : navigated.widget_name.c_str(),
+        utils::hex_str(function_address).c_str());
+    snapshot = std::move(navigated);
     return true;
 }
 
@@ -318,28 +381,39 @@ std::string Snapshot::text() const {
     return result;
 }
 
-bool open(ea_t function_address, Snapshot& snapshot, std::string& error) {
+bool open(ea_t function_address,
+          Snapshot& snapshot,
+          std::string& error,
+          OpenMode mode) {
+    if (mode == OpenMode::reuse_existing) {
+        std::string reuse_error;
+        if (try_reuse_pseudocode(function_address, snapshot, reuse_error)) {
+            return true;
+        }
+        if (!reuse_error.empty()) {
+            error = std::move(reuse_error);
+            return false;
+        }
+    }
+
     if (!activate_stable_idaview(function_address, error)) return false;
     bool generated = process_ui_action("hx:GenPseudo");
     if (!generated) {
         // Desktop restoration can leave a valid pseudocode widget visible
-        // before hx:GenPseudo's action context is enabled. Semantically
-        // reactivate that widget and retry once. If the action is still
-        // unavailable, reuse the restored widget only after proving that it
-        // displays the requested function.
-        TWidget* restored = current_pseudocode_widget();
-        if (restored != nullptr) {
+        // before hx:GenPseudo's action context is enabled. Retry through a
+        // healthy restored widget only in ordinary reuse mode. Forced
+        // generation must never satisfy persistence from an older view.
+        TWidget* restored = mode == OpenMode::reuse_existing
+            ? current_pseudocode_widget()
+            : nullptr;
+        if (restored != nullptr && !pseudocode_teardown_pending()) {
             activate_widget(restored, true);
-            if (!activate_stable_idaview(function_address, error)) return false;
-            generated = process_ui_action("hx:GenPseudo");
-            if (!generated) {
-                Snapshot candidate;
-                std::string read_error;
-                if (read_widget(restored, candidate, read_error)
-                    && snapshot_matches_function(candidate, function_address)) {
-                    snapshot = std::move(candidate);
-                    return true;
-                }
+            Snapshot candidate;
+            std::string read_error;
+            if (read_widget(restored, candidate, read_error)
+                && snapshot_matches_function(candidate, function_address)) {
+                snapshot = std::move(candidate);
+                return true;
             }
         }
         if (!generated) {
@@ -356,6 +430,12 @@ bool open(ea_t function_address, Snapshot& snapshot, std::string& error) {
     activate_widget(widget, true);
     if (!read_widget(widget, snapshot, error)) {
         error = "Pseudocode generation failed: " + error;
+        return false;
+    }
+    if (!snapshot_matches_function(snapshot, function_address)) {
+        snapshot.clear();
+        error = "Pseudocode generation failed: the activated widget does not "
+                "display the requested function";
         return false;
     }
     return true;

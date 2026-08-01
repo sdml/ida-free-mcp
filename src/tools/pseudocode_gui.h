@@ -38,9 +38,21 @@ struct Snapshot {
     std::string text() const;
 };
 
+enum class OpenMode {
+    /// Reuse and navigate a healthy existing pseudocode widget when possible.
+    reuse_existing,
+    /// Generate a fresh view after a lifecycle-verified close. Persistence
+    /// verification uses this mode so it cannot succeed from a stale view.
+    force_generate,
+};
+
 /// Navigate to a function, invoke IDA Free's F5 action, and read the resulting
-/// pseudocode widget with core custom-viewer APIs.
-bool open(ea_t function_address, Snapshot& snapshot, std::string& error);
+/// pseudocode widget with core custom-viewer APIs. Ordinary callers reuse one
+/// healthy view; persistence verification explicitly requests force_generate.
+bool open(ea_t function_address,
+          Snapshot& snapshot,
+          std::string& error,
+          OpenMode mode = OpenMode::reuse_existing);
 
 /// Refresh and read the current pseudocode widget.
 bool refresh(Snapshot& snapshot, std::string& error);

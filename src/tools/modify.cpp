@@ -638,7 +638,10 @@ public:
                 const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
             std::string reopen_error;
             const bool opened = pseudocode_gui::open(
-                function_address, self->snapshot_, reopen_error);
+                function_address,
+                self->snapshot_,
+                reopen_error,
+                pseudocode_gui::OpenMode::force_generate);
             return json{{"ok", opened}, {"error", reopen_error}};
         });
         if (!response.value("ok", false)) {

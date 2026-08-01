@@ -107,7 +107,7 @@ All IDA SDK and widget operations are marshalled to IDA's main thread with heap-
 | **Stack** | `stack_frame`, `declare_stack`, `delete_stack` |
 | **Pseudocode GUI** | `decompile`, `pseudocode_area`, `debug_mode` |
 
-`decompile` uses the IDA Free GUI action `hx:GenPseudo` and reads the custom pseudocode viewer. It does not initialize or call the programmatic Hex-Rays SDK interface.
+`decompile` uses the IDA Free pseudocode GUI and reads its custom viewer. It navigates a healthy existing pseudocode tab in place when possible and invokes `hx:GenPseudo` only when a view must be generated. This prevents repeated analysis calls from accumulating one tab per function. Existing user-created pseudocode tabs are never closed automatically. The tool does not initialize or call the programmatic Hex-Rays SDK interface.
 
 ### Renaming enums, structure fields, and pseudocode locals in IDA Free
 
