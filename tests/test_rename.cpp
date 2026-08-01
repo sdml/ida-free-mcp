@@ -280,6 +280,87 @@ TEST_CASE("register local follows submit refresh reopen verification states") {
     }));
 }
 
+TEST_CASE("deferred persistence closes and reopens once after item verification") {
+    auto backend = backend_with(pseudocode({
+        "int first;",
+        "int second;",
+        "return first + second;",
+    }));
+
+    json results = json::array();
+    results.push_back(rename_tool::rename_local_variable(
+        local_item("first", "renamedFirst"), backend, true));
+    results.push_back(rename_tool::rename_local_variable(
+        local_item("second", "renamedSecond"), backend, true));
+
+    CHECK(results[0]["ok"] == true);
+    CHECK(results[0]["verified"] == true);
+    CHECK(results[0]["persisted"] == false);
+    CHECK(results[0]["_persistence_pending"] == true);
+    CHECK(std::count(
+        backend.transitions.begin(), backend.transitions.end(),
+        "reopen_pseudocode") == 0);
+
+    rename_tool::finalize_local_persistence(results, backend);
+
+    CHECK(results[0]["persisted"] == true);
+    CHECK(results[1]["persisted"] == true);
+    CHECK_FALSE(results[0].contains("_persistence_pending"));
+    CHECK_FALSE(results[1].contains("_persistence_pending"));
+    CHECK(std::count(
+        backend.transitions.begin(), backend.transitions.end(),
+        "reopen_pseudocode") == 1);
+}
+
+TEST_CASE("deferred persistence failure is reported for every function item") {
+    auto backend = backend_with(pseudocode({"int first;", "int second;"}));
+    backend.persist_change = false;
+    json results = json::array({
+        rename_tool::rename_local_variable(
+            local_item("first", "renamedFirst"), backend, true),
+        rename_tool::rename_local_variable(
+            local_item("second", "renamedSecond"), backend, true),
+    });
+
+    rename_tool::finalize_local_persistence(results, backend);
+
+    CHECK(results[0]["ok"] == false);
+    CHECK(results[1]["ok"] == false);
+    CHECK(results[0]["persisted"] == false);
+    CHECK(results[1]["persisted"] == false);
+    CHECK(std::string(results[0]["error"]).find(
+              "Persistence verification failed") != std::string::npos);
+    CHECK(std::count(
+        backend.transitions.begin(), backend.transitions.end(),
+        "reopen_pseudocode") == 1);
+}
+
+TEST_CASE("deferred persistence reopens each affected function exactly once") {
+    FakeGuiBackend backend;
+    backend.functions[0xA3A80] = pseudocode({"int first;", "int second;"});
+    backend.functions[0x401000] = pseudocode({"int third;"});
+
+    json second_function = local_item("third", "renamedThird");
+    second_function["addr"] = "0x401000";
+    json results = json::array({
+        rename_tool::rename_local_variable(
+            local_item("first", "renamedFirst"), backend, true),
+        rename_tool::rename_local_variable(
+            second_function, backend, true),
+        rename_tool::rename_local_variable(
+            local_item("second", "renamedSecond"), backend, true),
+    });
+
+    rename_tool::finalize_local_persistence(results, backend);
+
+    CHECK(results[0]["persisted"] == true);
+    CHECK(results[1]["persisted"] == true);
+    CHECK(results[2]["persisted"] == true);
+    CHECK(std::count(
+        backend.transitions.begin(), backend.transitions.end(),
+        "reopen_pseudocode") == 2);
+}
+
 TEST_CASE("ordinary stack local and generated split alias use pseudocode not frame state") {
     SUBCASE("ordinary stack local") {
         auto backend = backend_with(pseudocode({
@@ -515,10 +596,10 @@ TEST_CASE("valid ambiguous and valid local items produce mixed ordered results")
     }));
     rename_tool::RenameBatchHandlers handlers;
     handlers.local = [&](const json& item, size_t) {
-        return rename_tool::rename_local_variable(item, backend);
+        return rename_tool::rename_local_variable(item, backend, true);
     };
 
-    const json result = rename_tool::execute_batch(
+    json result = rename_tool::execute_batch(
         {{"batch", {{"local", json::array({
             local_item("effect", "effectRecord"),
             local_item("flyingSpriteInd", "spawnedFlyingSpriteInd"),
@@ -526,6 +607,7 @@ TEST_CASE("valid ambiguous and valid local items produce mixed ordered results")
             local_item("animationCase", "selectedAnimationCase"),
         })}}}},
         handlers);
+    rename_tool::finalize_local_persistence(result["local"], backend);
 
     REQUIRE(result["local"].size() == 4);
     CHECK(result["local"][0]["ok"] == true);
@@ -540,6 +622,9 @@ TEST_CASE("valid ambiguous and valid local items produce mixed ordered results")
     CHECK(result["local"][3]["persisted"] == true);
     CHECK(rename_tool::contains_identifier(
         backend.functions.at(0xA3A80), "selectedAnimationCase"));
+    CHECK(std::count(
+        backend.transitions.begin(), backend.transitions.end(),
+        "reopen_pseudocode") == 1);
 }
 
 TEST_CASE("per-item cleanup runs after exceptions and later items continue") {

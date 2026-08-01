@@ -6,21 +6,131 @@
 
 #ifndef IDA_MCP_TESTING
 
+#include <idp.hpp>
 #include <funcs.hpp>
 #include <lines.hpp>
 #include <netnode.hpp>
 #include <moves.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <utility>
 
 namespace pseudocode_gui {
+
+struct WidgetCloseState {
+    std::mutex mutex;
+    std::condition_variable changed;
+    TWidget* widget = nullptr;
+    std::string widget_name;
+    bool closing_seen = false;
+    bool invisible_seen = false;
+    bool idle_barrier_scheduled = false;
+    bool idle_barrier_complete = false;
+    bool idle_barrier_failed = false;
+};
+
 namespace {
 
 constexpr int kMaxPlaces = 50000;
 constexpr int kMaxGeneratedLines = 5000;
 
 std::timed_mutex g_operation_mutex;
+std::mutex g_close_state_mutex;
+std::shared_ptr<WidgetCloseState> g_active_close;
+
+void release_active_close(const std::shared_ptr<WidgetCloseState>& state) {
+    std::lock_guard<std::mutex> lock(g_close_state_mutex);
+    if (g_active_close == state) g_active_close.reset();
+}
+
+class CloseIdleBarrier final : public ui_request_t {
+public:
+    explicit CloseIdleBarrier(std::shared_ptr<WidgetCloseState> state)
+        : state_(std::move(state)) {}
+
+    bool idaapi run() override {
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            state_->idle_barrier_complete = true;
+        }
+        state_->changed.notify_all();
+        msg(
+            "[MCP][pseudocode.lifecycle] idle barrier complete for %s\n",
+            state_->widget_name.empty()
+                ? "<unnamed pseudocode widget>"
+                : state_->widget_name.c_str());
+        release_active_close(state_);
+        return false;
+    }
+
+private:
+    std::shared_ptr<WidgetCloseState> state_;
+};
+
+struct LifecycleListener final : public event_listener_t {
+    ssize_t idaapi on_event(ssize_t code, va_list arguments) override {
+        if (code != ui_widget_closing && code != ui_widget_invisible) return 0;
+
+        TWidget* widget = va_arg(arguments, TWidget*);
+        std::shared_ptr<WidgetCloseState> state;
+        {
+            std::lock_guard<std::mutex> lock(g_close_state_mutex);
+            state = g_active_close;
+        }
+        if (state == nullptr || state->widget != widget) return 0;
+
+        if (code == ui_widget_closing) {
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->closing_seen = true;
+            }
+            state->changed.notify_all();
+            msg(
+                "[MCP][pseudocode.lifecycle] widget closing: %s\n",
+                state->widget_name.c_str());
+            return 0;
+        }
+
+        bool schedule_barrier = false;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->invisible_seen = true;
+            if (!state->idle_barrier_scheduled) {
+                state->idle_barrier_scheduled = true;
+                schedule_barrier = true;
+            }
+        }
+        state->changed.notify_all();
+        msg(
+            "[MCP][pseudocode.lifecycle] widget invisible: %s\n",
+            state->widget_name.c_str());
+
+        if (schedule_barrier) {
+            auto* barrier = new CloseIdleBarrier(state);
+            const int request_id = execute_ui_requests(barrier, nullptr);
+            if (request_id <= 0) {
+                // The SDK transfers ownership of ui_request_t objects to
+                // execute_ui_requests(), including its error path. Do not
+                // reclaim the request here: IDA may still own it even when
+                // the returned request id reports failure.
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    state->idle_barrier_failed = true;
+                }
+                state->changed.notify_all();
+                release_active_close(state);
+            }
+        }
+        return 0;
+    }
+};
+
+LifecycleListener g_lifecycle_listener;
+bool g_lifecycle_hooked = false;
 
 bool is_pseudocode_widget(TWidget* widget) {
     return widget != nullptr && get_widget_type(widget) == BWN_PSEUDOCODE;
@@ -38,6 +148,18 @@ TWidget* current_pseudocode_widget() {
         qsnprintf(name, sizeof(name), "Pseudocode-%c", suffix);
         widget = find_widget(name);
         if (is_pseudocode_widget(widget)) return widget;
+    }
+    return nullptr;
+}
+
+TWidget* find_disassembly_widget() {
+    for (char suffix = 'A'; suffix <= 'Z'; ++suffix) {
+        char name[32];
+        qsnprintf(name, sizeof(name), "IDA View-%c", suffix);
+        TWidget* widget = find_widget(name);
+        if (widget != nullptr && get_widget_type(widget) == BWN_DISASM) {
+            return widget;
+        }
     }
     return nullptr;
 }
@@ -134,6 +256,16 @@ bool snapshot_matches_function(const Snapshot& snapshot, ea_t function_address) 
         snapshot.document, std::string(function_name.c_str()));
 }
 
+bool ensure_lifecycle_hook(std::string& error) {
+    if (g_lifecycle_hooked) return true;
+    if (!hook_event_listener(HT_UI, &g_lifecycle_listener, nullptr)) {
+        error = "Could not install the pseudocode widget lifecycle hook";
+        return false;
+    }
+    g_lifecycle_hooked = true;
+    return true;
+}
+
 } // namespace
 
 std::timed_mutex& operation_mutex() {
@@ -187,7 +319,7 @@ std::string Snapshot::text() const {
 }
 
 bool open(ea_t function_address, Snapshot& snapshot, std::string& error) {
-    jumpto(function_address);
+    if (!activate_stable_idaview(function_address, error)) return false;
     bool generated = process_ui_action("hx:GenPseudo");
     if (!generated) {
         // Desktop restoration can leave a valid pseudocode widget visible
@@ -198,7 +330,7 @@ bool open(ea_t function_address, Snapshot& snapshot, std::string& error) {
         TWidget* restored = current_pseudocode_widget();
         if (restored != nullptr) {
             activate_widget(restored, true);
-            jumpto(function_address);
+            if (!activate_stable_idaview(function_address, error)) return false;
             generated = process_ui_action("hx:GenPseudo");
             if (!generated) {
                 Snapshot candidate;
@@ -277,11 +409,96 @@ bool move_cursor(const Snapshot& snapshot,
     return true;
 }
 
-void close_for_reopen(Snapshot& snapshot) {
-    if (is_pseudocode_widget(snapshot.widget)) {
-        close_widget(snapshot.widget, WCLS_SAVE);
+bool activate_stable_idaview(ea_t address, std::string& error) {
+    // UIJMP_IDAVIEW chooses an IDA view for the address, but IDA Free can
+    // leave a desktop-restored pseudocode tab current until the next UI turn.
+    // Explicitly activate a concrete disassembly widget first. The close path
+    // runs in a later callback and verifies that this activation has settled.
+    TWidget* idaview = find_disassembly_widget();
+    if (idaview == nullptr) {
+        idaview = open_disasm_window("MCP Navigation");
     }
+    if (idaview == nullptr || get_widget_type(idaview) != BWN_DISASM) {
+        error = "Could not locate or open a stable IDA disassembly view";
+        return false;
+    }
+    activate_widget(idaview, true);
+
+    const int jump_flags =
+        UIJMP_ACTIVATE | UIJMP_DONTPUSH | UIJMP_IDAVIEW;
+    if (!jumpto(address, -1, jump_flags)) {
+        error = "Could not navigate to a stable IDA disassembly view at "
+            + utils::hex_str(address);
+        return false;
+    }
+    return true;
+}
+
+bool close_for_reopen(Snapshot& snapshot,
+                      WidgetCloseHandle& handle,
+                      std::string& error) {
+    if (!is_pseudocode_widget(snapshot.widget)) {
+        error = "Pseudocode widget disappeared before close";
+        return false;
+    }
+    if (!ensure_lifecycle_hook(error)) return false;
+
+    TWidget* current = get_current_widget();
+    if (current == snapshot.widget
+        || (current != nullptr && get_widget_type(current) == BWN_PSEUDOCODE)) {
+        error = "Refusing to close pseudocode while it is still IDA's current view";
+        return false;
+    }
+
+    auto state = std::make_shared<WidgetCloseState>();
+    state->widget = snapshot.widget;
+    state->widget_name = snapshot.widget_name;
+    {
+        std::lock_guard<std::mutex> lock(g_close_state_mutex);
+        if (g_active_close != nullptr) {
+            error = "Another pseudocode widget teardown is still pending";
+            return false;
+        }
+        g_active_close = state;
+    }
+
+    TWidget* widget = snapshot.widget;
     snapshot.clear();
+    handle = state;
+    close_widget(widget, WCLS_SAVE | WCLS_NO_CONTEXT);
+    return true;
+}
+
+bool wait_for_close(const WidgetCloseHandle& handle,
+                    double timeout_seconds,
+                    std::string& error) {
+    if (handle == nullptr) {
+        error = "Pseudocode close wait handle is missing";
+        return false;
+    }
+
+    std::unique_lock<std::mutex> lock(handle->mutex);
+    const bool signaled = handle->changed.wait_for(
+        lock,
+        std::chrono::duration<double>(timeout_seconds),
+        [&handle]() {
+            return handle->idle_barrier_complete
+                || handle->idle_barrier_failed;
+        });
+    if (!signaled) {
+        error = "Pseudocode widget teardown timed out waiting for "
+            "ui_widget_invisible and the idle-loop barrier"
+            " (closing=" + std::string(handle->closing_seen ? "yes" : "no")
+            + ", invisible="
+            + std::string(handle->invisible_seen ? "yes" : "no") + ")";
+        return false;
+    }
+    if (handle->idle_barrier_failed) {
+        error = "IDA rejected the pseudocode teardown idle-loop barrier";
+        return false;
+    }
+
+    return true;
 }
 
 } // namespace pseudocode_gui

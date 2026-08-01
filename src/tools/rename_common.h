@@ -101,7 +101,17 @@ bool contains_identifier(const PseudocodeDocument& document,
                          const std::string& name);
 
 /// Rename one pseudocode local through an injectable IDA Free GUI backend.
-json rename_local_variable(const json& item, PseudocodeLocalBackend& backend);
+/// When defer_persistence is true, post-submit verification still occurs but
+/// close/reopen persistence verification is left to
+/// finalize_local_persistence().
+json rename_local_variable(const json& item,
+                           PseudocodeLocalBackend& backend,
+                           bool defer_persistence = false);
+
+/// Close/reopen once per function and finalize every successful deferred
+/// local result for that function. Internal pending markers are removed.
+void finalize_local_persistence(json& local_results,
+                                PseudocodeLocalBackend& backend);
 
 /// MCP schema for the unified rename tool.
 json input_schema();

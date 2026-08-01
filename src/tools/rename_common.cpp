@@ -472,7 +472,9 @@ bool contains_identifier(const PseudocodeDocument& document,
     return !find_occurrences(document, name).empty();
 }
 
-json rename_local_variable(const json& item, PseudocodeLocalBackend& backend) {
+json rename_local_variable(const json& item,
+                           PseudocodeLocalBackend& backend,
+                           bool defer_persistence) {
     const std::string input_addr = item.value("addr", "");
     const std::string old_name = item.value("old", "");
     const std::string new_name = item.value("name", "");
@@ -546,6 +548,14 @@ json rename_local_variable(const json& item, PseudocodeLocalBackend& backend) {
     }
 
     if (old_name == new_name) {
+        if (defer_persistence) {
+            result["ok"] = true;
+            result["verified"] = true;
+            result["_persistence_pending"] = true;
+            backend.report_stage(
+                "persistence verification deferred", "unchanged identifier");
+            return result;
+        }
         backend.report_stage(
             "persistence verification request", "unchanged identifier");
         PseudocodeDocument reopened;
@@ -593,6 +603,14 @@ json rename_local_variable(const json& item, PseudocodeLocalBackend& backend) {
     result["lvar_changed"] = true;
     result["verified"] = true;
 
+    if (defer_persistence) {
+        result["ok"] = true;
+        result["_persistence_pending"] = true;
+        backend.report_stage(
+            "persistence verification deferred", new_name);
+        return result;
+    }
+
     backend.report_stage("persistence verification request", new_name);
     PseudocodeDocument reopened;
     if (!backend.reopen_pseudocode(function_address, reopened, error)) {
@@ -610,6 +628,99 @@ json rename_local_variable(const json& item, PseudocodeLocalBackend& backend) {
     result["ok"] = true;
     backend.report_stage("persistence verification complete", "verified");
     return result;
+}
+
+void finalize_local_persistence(json& local_results,
+                                PseudocodeLocalBackend& backend) {
+    if (!local_results.is_array()) return;
+
+    struct FunctionGroup {
+        ea_t address = BADADDR;
+        std::vector<size_t> result_indices;
+    };
+    std::vector<FunctionGroup> groups;
+
+    for (size_t index = 0; index < local_results.size(); ++index) {
+        json& result = local_results[index];
+        if (!result.is_object()
+            || !result.value("_persistence_pending", false)) {
+            continue;
+        }
+
+        ea_t address = BADADDR;
+        try {
+            address = utils::parse_address(result.value("addr", ""));
+        } catch (const std::exception& exception) {
+            result["ok"] = false;
+            result["error"] = std::string("Persistence verification failed: ")
+                + exception.what();
+            result.erase("_persistence_pending");
+            continue;
+        }
+
+        auto found = std::find_if(
+            groups.begin(), groups.end(), [address](const FunctionGroup& group) {
+                return group.address == address;
+            });
+        if (found == groups.end()) {
+            groups.push_back({address, {index}});
+        } else {
+            found->result_indices.push_back(index);
+        }
+    }
+
+    for (const FunctionGroup& group : groups) {
+        backend.report_stage(
+            "batch persistence verification request",
+            utils::hex_str(group.address) + " items="
+                + std::to_string(group.result_indices.size()));
+
+        PseudocodeDocument reopened;
+        std::string error;
+        bool reopened_ok = false;
+        try {
+            reopened_ok =
+                backend.reopen_pseudocode(group.address, reopened, error);
+        } catch (const std::exception& exception) {
+            error = exception.what();
+        } catch (...) {
+            error = "unknown exception while reopening pseudocode";
+        }
+
+        for (size_t index : group.result_indices) {
+            json& result = local_results[index];
+            result.erase("_persistence_pending");
+            if (!reopened_ok) {
+                result["ok"] = false;
+                result["persisted"] = false;
+                result["error"] = "Persistence verification failed: "
+                    + (error.empty()
+                        ? std::string("could not reopen pseudocode")
+                        : error);
+                continue;
+            }
+
+            const std::string old_name = result.value("old", "");
+            const std::string new_name = result.value("name", "");
+            const std::string detail =
+                verification_detail(reopened, old_name, new_name);
+            if (!detail.empty()) {
+                result["ok"] = false;
+                result["persisted"] = false;
+                result["error"] =
+                    "Persistence verification failed: " + detail;
+                continue;
+            }
+
+            result["ok"] = true;
+            result["persisted"] = true;
+            result["verified"] = true;
+            result["error"] = nullptr;
+        }
+        backend.report_stage(
+            "batch persistence verification complete",
+            utils::hex_str(group.address));
+    }
 }
 
 json input_schema() {

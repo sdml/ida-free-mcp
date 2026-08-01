@@ -6,6 +6,7 @@
 
 #include <kernwin.hpp>
 
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -55,11 +56,25 @@ bool move_cursor(const Snapshot& snapshot,
                  size_t column,
                  std::string& error);
 
-/// Close the current pseudocode view and release its retained cursor places.
-/// The caller must return to IDA's UI loop before navigating or opening
-/// pseudocode again. Hex-Rays can still be tearing down the current view until
-/// the callback that called close_widget() has returned.
-void close_for_reopen(Snapshot& snapshot);
+/// Explicitly activate an existing (or fallback) disassembly widget, then
+/// force address navigation through UIJMP_IDAVIEW. Never let global jumpto()
+/// select a current or closing pseudocode view.
+bool activate_stable_idaview(ea_t address, std::string& error);
+
+struct WidgetCloseState;
+using WidgetCloseHandle = std::shared_ptr<WidgetCloseState>;
+
+/// Close an inactive pseudocode view and begin tracked teardown. A stable
+/// non-pseudocode view must already be current.
+bool close_for_reopen(Snapshot& snapshot,
+                      WidgetCloseHandle& handle,
+                      std::string& error);
+
+/// Wait on the MCP worker until IDA reports ui_widget_invisible and a
+/// subsequent idle-loop barrier has run. This function does not call IDA APIs.
+bool wait_for_close(const WidgetCloseHandle& handle,
+                    double timeout_seconds,
+                    std::string& error);
 
 } // namespace pseudocode_gui
 
