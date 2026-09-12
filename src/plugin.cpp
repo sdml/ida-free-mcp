@@ -74,6 +74,7 @@ static void write_instance_file(int port, const std::string& idb_path) {
         {"port", port},
         {"pid", get_pid()},
         {"idb_path", idb_path},
+        {"version", IDA_MCP_VERSION_DISPLAY},
     };
 
     auto file = dir / (std::to_string(get_pid()) + ".json");
@@ -159,7 +160,7 @@ struct McpPlugmod : public plugmod_t {
         idasync::install_dialog_hook();
 
         // Create protocol and register everything
-        protocol = std::make_unique<mcp::McpProtocol>("ida-free-mcp", IDA_MCP_VERSION);
+        protocol = std::make_unique<mcp::McpProtocol>("ida-free-mcp", IDA_MCP_VERSION_DISPLAY);
 
         register_core_tools(*protocol);
         register_analysis_tools(*protocol);
@@ -199,7 +200,8 @@ struct McpPlugmod : public plugmod_t {
 // ═══════════════════════════════════════════════════════════════════
 
 static plugmod_t* idaapi init() {
-    msg("[MCP] Native plugin loaded, use Edit -> Plugins -> MCP (Ctrl+Alt+M) to start the server\n");
+    msg("[MCP] IDA Free MCP v%s loaded; use Edit -> Plugins -> MCP (Ctrl+Alt+M) to start the server\n",
+        IDA_MCP_VERSION_DISPLAY);
     return new McpPlugmod();
 }
 
@@ -212,7 +214,7 @@ plugin_t PLUGIN = {
     init,                          // init
     nullptr,                       // term (handled by plugmod_t destructor)
     nullptr,                       // run (handled by plugmod_t::run)
-    "IDA Free MCP Server (Native)", // comment
+    "IDA Free MCP Server v" IDA_MCP_VERSION_DISPLAY " (Native)", // comment
     "Native IDA Free MCP server for LLM-assisted reverse engineering", // help
     "MCP",                         // wanted_name
     "Ctrl-Alt-M",                  // wanted_hotkey

@@ -78,6 +78,7 @@ struct RenameBatchHandlers {
     RenameItemHandler func;
     RenameItemHandler data;
     RenameItemHandler enum_type;
+    RenameItemHandler enum_member;
     RenameItemHandler struct_member;
     RenameItemHandler stack;
     RenameItemHandler local;

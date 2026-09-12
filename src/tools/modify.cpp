@@ -21,6 +21,7 @@
 
 #include <chrono>
 #include <cctype>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -220,6 +221,99 @@ static json rename_enum_item(const json& item) {
     return result;
 }
 
+static json rename_enum_member_item(const json& item) {
+    const std::string enum_name = item.value("enum", "");
+    const std::string old_name = item.value("old", "");
+    const std::string new_name = item.value("name", "");
+    json result = {
+        {"enum", enum_name},
+        {"old", old_name},
+        {"name", new_name},
+        {"ok", false},
+        {"backend", "ida_type_system"},
+        {"member_changed", false},
+        {"persisted", false},
+        {"verified", false},
+        {"error", nullptr},
+    };
+
+    if (!rename_tool::is_valid_identifier(new_name) || !is_ident(new_name.c_str())) {
+        result["error"] = "Invalid enum member identifier: '" + new_name + "'";
+        return result;
+    }
+
+    const tid_t enum_tid = get_named_type_tid(enum_name.c_str());
+    if (enum_tid == BADADDR) {
+        result["error"] = "Named enum type not found: " + enum_name;
+        return result;
+    }
+
+    tinfo_t enum_tif;
+    if (!enum_tif.get_type_by_tid(enum_tid) || !enum_tif.is_enum()) {
+        result["error"] = "Named type is not an enum: " + enum_name;
+        return result;
+    }
+    result["tid"] = utils::hex_str(enum_tid);
+
+    edm_t old_member;
+    const ssize_t old_index = enum_tif.get_edm(&old_member, old_name.c_str());
+    if (old_index < 0) {
+        result["error"] = "Enum member not found: " + enum_name + "." + old_name;
+        return result;
+    }
+    result["member_index"] = static_cast<int>(old_index);
+    result["value"] = utils::hex_str(static_cast<ea_t>(old_member.value));
+
+    edm_t collision_member;
+    const ssize_t collision_index =
+        enum_tif.get_edm(&collision_member, new_name.c_str());
+    if (old_name != new_name && collision_index >= 0) {
+        result["error"] = "Enum member name collision: '" + new_name +
+            "' already exists in " + enum_name;
+        return result;
+    }
+
+    const tid_t member_tid = enum_tif.get_edm_tid(static_cast<size_t>(old_index));
+    const tid_t named_tid = get_named_type_tid(new_name.c_str());
+    if (old_name != new_name && named_tid != BADADDR && named_tid != member_tid) {
+        result["error"] = "Enum member name collision: '" + new_name +
+            "' is already used by a named type or enumerator";
+        return result;
+    }
+
+    if (old_name != new_name) {
+        const tinfo_code_t code = enum_tif.rename_edm(
+            static_cast<size_t>(old_index), new_name.c_str());
+        if (code != TERR_OK) {
+            result["error"] = "Enum member rename failed: " +
+                describe_tinfo_error(code) + " (code " + std::to_string(code) + ")";
+            return result;
+        }
+        result["member_changed"] = true;
+    }
+
+    // rename_edm() persists attached local-type-library types immediately.
+    // Reload the named enum so success does not depend on the mutated object.
+    tinfo_t verified_tif;
+    edm_t verified_member;
+    edm_t leftover;
+    if (!verified_tif.get_type_by_tid(enum_tid)
+        || !verified_tif.is_enum()
+        || verified_tif.get_edm(&verified_member, new_name.c_str()) != old_index
+        || verified_member.name != new_name.c_str()
+        || verified_member.value != old_member.value
+        || (old_name != new_name
+            && verified_tif.get_edm(&leftover, old_name.c_str()) >= 0)) {
+        result["error"] = "Enum member persistence verification failed";
+        return result;
+    }
+
+    result["persisted"] = true;
+    result["verified"] = true;
+    result["ok"] = true;
+    return result;
+}
+
 static json rename_struct_member_item(const json& item) {
     const std::string struct_name = item.value("struct", "");
     const std::string old_name = item.value("old", "");
@@ -390,10 +484,57 @@ public:
             return;
         }
         trace("item session destruction request");
-        dispatch([](const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
-            self->snapshot_.clear();
-            return json::object();
+        std::string generation_error;
+        if (!pseudocode_gui::wait_for_generation(
+                snapshot_, 15.0, generation_error)) {
+            throw std::runtime_error(generation_error);
+        }
+        const json prepared = dispatch([](
+                const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
+            bool needs_close = false;
+            std::string cleanup_error;
+            const bool ok = pseudocode_gui::prepare_cleanup(
+                self->snapshot_, needs_close, cleanup_error);
+            return json{
+                {"ok", ok},
+                {"needs_close", needs_close},
+                {"error", cleanup_error},
+            };
         });
+        if (!prepared.value("ok", false)) {
+            throw std::runtime_error(prepared.value(
+                "error", std::string("Could not prepare pseudocode cleanup")));
+        }
+        if (prepared.value("needs_close", false)) {
+            const json submitted = dispatch([](
+                    const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
+                std::string cleanup_error;
+                const bool ok = pseudocode_gui::close_temporary(
+                    self->snapshot_, self->close_handle_, cleanup_error);
+                return json{{"ok", ok}, {"error", cleanup_error}};
+            });
+            if (!submitted.value("ok", false)) {
+                throw std::runtime_error(submitted.value(
+                    "error", std::string("Could not close temporary pseudocode")));
+            }
+            std::string wait_error;
+            if (!pseudocode_gui::wait_for_close(
+                    close_handle_, 15.0, wait_error)) {
+                throw std::runtime_error(wait_error);
+            }
+            const json restored = dispatch([](
+                    const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
+                std::string restore_error;
+                const bool ok = pseudocode_gui::restore_after_close(
+                    self->close_handle_, restore_error);
+                return json{{"ok", ok}, {"error", restore_error}};
+            });
+            if (!restored.value("ok", false)) {
+                throw std::runtime_error(restored.value(
+                    "error", std::string("Could not restore the previous IDA widget")));
+            }
+            close_handle_.reset();
+        }
         trace("item session destruction complete");
     }
 
@@ -466,15 +607,11 @@ public:
                          rename_tool::PseudocodeDocument& document,
                          std::string& error) override {
         trace("pseudocode open request");
-        const json response = dispatch([function_address](
-                const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
-            std::string open_error;
-            const bool opened = pseudocode_gui::open(
-                function_address, self->snapshot_, open_error);
-            return json{{"ok", opened}, {"error", open_error}};
-        });
-        if (!response.value("ok", false)) {
-            error = response.value("error", "Pseudocode generation failed");
+        if (!open_generated_viewer(
+                function_address,
+                pseudocode_gui::OpenMode::temporary,
+                error)) {
+            if (error.empty()) error = "Pseudocode generation failed";
             trace("pseudocode open failed", error);
             return false;
         }
@@ -504,16 +641,15 @@ public:
         // requests so hx:GenPseudo can never consume hx:Rename's request.
         trace("rename action retry reactivation request", result.error);
         const ea_t function_address = function_address_;
-        const json reactivated = dispatch([function_address](
-                const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
-            std::string error;
-            const bool opened = pseudocode_gui::open(
-                function_address, self->snapshot_, error);
-            return json{{"ok", opened}, {"error", error}};
-        });
-        if (!reactivated.value("ok", false)) {
+        std::string reactivation_error;
+        if (!open_generated_viewer(
+                function_address,
+                pseudocode_gui::OpenMode::temporary,
+                reactivation_error)) {
             result.error += "; pseudocode reactivation failed: " +
-                reactivated.value("error", std::string("unknown error"));
+                (reactivation_error.empty()
+                    ? std::string("unknown error")
+                    : reactivation_error);
             trace("rename action retry reactivation failed", result.error);
             return result;
         }
@@ -572,16 +708,15 @@ public:
         // retained cursor places, and one backend can serve several functions.
         trace("batch verification pseudocode open request",
               utils::hex_str(function_address));
-        const json prepared = dispatch([function_address](
-                const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
-            std::string open_error;
-            const bool opened = pseudocode_gui::open(
-                function_address, self->snapshot_, open_error);
-            return json{{"ok", opened}, {"error", open_error}};
-        });
-        if (!prepared.value("ok", false)) {
+        std::string generation_error;
+        if (!open_generated_viewer(
+                function_address,
+                pseudocode_gui::OpenMode::temporary,
+                generation_error)) {
             error = "Could not prepare pseudocode for persistence verification: "
-                + prepared.value("error", std::string("unknown error"));
+                + (generation_error.empty()
+                    ? std::string("unknown error")
+                    : generation_error);
             trace("batch verification preparation failed", error);
             return false;
         }
@@ -634,19 +769,15 @@ public:
         trace("pseudocode teardown quiescent");
 
         trace("pseudocode reopen request");
-        const json response = dispatch([function_address](
-                const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
-            std::string reopen_error;
-            const bool opened = pseudocode_gui::open(
+        generation_error.clear();
+        if (!open_generated_viewer(
                 function_address,
-                self->snapshot_,
-                reopen_error,
-                pseudocode_gui::OpenMode::force_generate);
-            return json{{"ok", opened}, {"error", reopen_error}};
-        });
-        if (!response.value("ok", false)) {
+                pseudocode_gui::OpenMode::force_generate,
+                generation_error)) {
             error = "Could not reopen pseudocode: " +
-                response.value("error", std::string("unknown error"));
+                (generation_error.empty()
+                    ? std::string("unknown error")
+                    : generation_error);
             trace("pseudocode reopen failed", error);
             return false;
         }
@@ -675,6 +806,31 @@ private:
             trace("UI dispatch failed", exception.what());
             throw;
         }
+    }
+
+    bool open_generated_viewer(
+            ea_t function_address,
+            pseudocode_gui::OpenMode mode,
+            std::string& error) {
+        const auto run_on_main = [this](
+                const pseudocode_gui::UiCallback& callback,
+                std::string& inner_error) {
+            const json response = dispatch([&callback](
+                    const std::shared_ptr<IdaFreePseudocodeLocalBackend>&) {
+                std::string callback_error;
+                const bool ok = callback(callback_error);
+                return json{{"ok", ok}, {"error", callback_error}};
+            });
+            inner_error = response.value("error", std::string());
+            return response.value("ok", false);
+        };
+        return pseudocode_gui::open_generated(
+            function_address,
+            snapshot_,
+            error,
+            mode,
+            pseudocode_gui::FinishPolicy::exact_function,
+            run_on_main);
     }
 
     rename_tool::RenameSubmitResult invoke_rename_on_main(
@@ -823,6 +979,13 @@ static json tool_rename(const json& params) {
         return idasync::execute_on_main_thread(
             [item = std::move(item_copy)]() {
                 return rename_enum_item(item);
+            }, nullptr, 30.0);
+    };
+    handlers.enum_member = [](const json& item, size_t) {
+        json item_copy = item;
+        return idasync::execute_on_main_thread(
+            [item = std::move(item_copy)]() {
+                return rename_enum_member_item(item);
             }, nullptr, 30.0);
     };
     handlers.struct_member = [](const json& item, size_t) {
@@ -1130,8 +1293,9 @@ void register_modify_tools(McpProtocol& mcp) {
     mcp.register_tool(
         {"rename",
          "Unified IDA Free rename operation for functions, globals/data, named enum types, "
-         "structure or union members, stack-frame members, and persistent pseudocode local "
-         "variables. batch.enum and batch.struct use IDA's persistent type-system API. "
+         "enum members, structure or union members, stack-frame members, and persistent "
+         "pseudocode local variables. batch.enum, batch.enum_member, and batch.struct use "
+         "IDA's persistent type-system API. "
          "batch.local drives IDA Free's interactive "
          "pseudocode Rename action and verifies results after one lifecycle-safe close/reopen "
          "per affected function. "

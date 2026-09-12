@@ -135,7 +135,8 @@ bool McpHttpServer::start(const std::string& host, int port, int max_retries) {
         running_.store(true);
 
         server_thread_ = std::thread([this, host, try_port]() {
-            LOG_MSG("[MCP] Server started on port %d:\n", try_port);
+            LOG_MSG("[MCP] Server v%s started on port %d:\n",
+                    protocol_.version().c_str(), try_port);
             LOG_MSG("  Streamable HTTP: http://%s:%d/mcp\n", host.c_str(), try_port);
             LOG_MSG("  SSE: http://%s:%d/sse\n", host.c_str(), try_port);
 

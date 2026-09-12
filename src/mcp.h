@@ -117,6 +117,9 @@ public:
     static bool is_supported_protocol_version(const std::string& version);
     static const char* latest_protocol_version();
 
+    /// Application version advertised to clients and startup diagnostics.
+    const std::string& version() const { return version_; }
+
 private:
     std::string name_;
     std::string version_;

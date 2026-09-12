@@ -30,6 +30,25 @@ jobs:
         with:
           submodules: true
 
+      - name: Verify release version
+        shell: bash
+        run: |
+          version="$(tr -d '\r\n' < VERSION)"
+          suffix=""
+          if [ -f VERSION_SUFFIX ]; then
+            suffix="$(tr -d '\r\n' < VERSION_SUFFIX)"
+          fi
+          if [ -n "$suffix" ]; then
+            echo "VERSION_SUFFIX must be empty for a release (got '$suffix')" >&2
+            exit 1
+          fi
+          release_version="${GITHUB_REF_NAME#v}"
+          if [ "$release_version" != "$version" ]; then
+            echo "Release tag $GITHUB_REF_NAME does not match VERSION ($version)" >&2
+            exit 1
+          fi
+          echo "IDA_MCP_VERSION=$version" >> "$GITHUB_ENV"
+
       - name: Build tests
         run: |
           cmake -S . -B build/tests -DBUILD_PLUGIN=OFF -DBUILD_TESTS=ON
@@ -51,7 +70,7 @@ jobs:
               cmake -S . -B "build/plugin-$arch" -DBUILD_PLUGIN=ON -DBUILD_TESTS=OFF -DIDASDK=idasdk/src -DIDA_ARCH="$arch" -DCMAKE_OSX_ARCHITECTURES="$osx_arch"
               cmake --build "build/plugin-$arch" --config Release
             done
-            lipo -create build/plugin-arm64/ida_mcp.dylib build/plugin-x64/ida_mcp.dylib -output "ida_mcp-${{ matrix.name }}.dylib"
+            lipo -create build/plugin-arm64/ida_mcp.dylib build/plugin-x64/ida_mcp.dylib -output "ida_mcp-v${IDA_MCP_VERSION}-${{ matrix.name }}.dylib"
           else
             cmake -S . -B build/plugin -DBUILD_PLUGIN=ON -DBUILD_TESTS=OFF -DIDASDK=idasdk/src
             cmake --build build/plugin --config Release
@@ -64,7 +83,7 @@ jobs:
         run: |
           if [ "${{ runner.os }}" = "macOS" ]; then
             # Universal binary was already produced with its final name
-            dest="ida_mcp-macos-universal.dylib"
+            dest="ida_mcp-v${IDA_MCP_VERSION}-${{ matrix.name }}.dylib"
             # Strip rpaths pointing at the CI checkout (they don't exist on user machines;
             # IDA's own rpath resolves @rpath/libida.dylib at load time). Each slice
             # carries its own SDK lib rpath and install_name_tool requires the path to
@@ -88,7 +107,7 @@ jobs:
             fi
             ext="${{ matrix.artifact }}"
             ext=".${ext##*.}"
-            dest="ida_mcp-${{ matrix.name }}${ext}"
+            dest="ida_mcp-v${IDA_MCP_VERSION}-${{ matrix.name }}${ext}"
             cp "$src" "$dest"
           fi
           gh release upload ${{ github.ref_name }} "$dest" --clobber

@@ -25,14 +25,37 @@ using namespace mcp;
 
 static bool g_debug = false;
 
+struct DecompileCallState {
+    pseudocode_gui::Snapshot snapshot;
+    pseudocode_gui::WidgetCloseHandle close_handle;
+    ea_t function_address = BADADDR;
+    std::string address_text;
+
+    ~DecompileCallState() {
+        if (snapshot.line_places.empty()) return;
+        if (is_main_thread()) {
+            snapshot.clear();
+        } else {
+            msg(
+                "[MCP][decompile] UI unavailable during state destruction; "
+                "abandoning %llu retained cursor places\n",
+                static_cast<unsigned long long>(snapshot.line_places.size()));
+            snapshot.abandon();
+        }
+    }
+};
+
 static json tool_debug_mode(const json& params) {
     g_debug = params.value("enable", !g_debug);
     msg("[MCP] Debug mode: %s\n", g_debug ? "ON" : "OFF");
     return {{"debug", g_debug}};
 }
 
-static json tool_decompile_on_main(const json& params) {
+static json tool_decompile_resolve_on_main(
+        const json& params,
+        const std::shared_ptr<DecompileCallState>& state) {
     const std::string address_text = params.value("addr", "");
+    state->address_text = address_text;
 
     try {
         const ea_t address = utils::parse_address(address_text);
@@ -45,21 +68,10 @@ static json tool_decompile_on_main(const json& params) {
             };
         }
 
-        pseudocode_gui::Snapshot snapshot;
-        std::string error;
-        if (!pseudocode_gui::open(function->start_ea, snapshot, error)) {
-            return {
-                {"addr", utils::hex_str(function->start_ea)},
-                {"ok", false},
-                {"error", error},
-            };
-        }
-
+        state->function_address = function->start_ea;
         return {
-            {"addr", utils::hex_str(function->start_ea)},
-            {"pseudocode", snapshot.text()},
-            {"lines", snapshot.document.lines.size()},
             {"ok", true},
+            {"addr", utils::hex_str(function->start_ea)},
         };
     } catch (const std::exception& error) {
         return {
@@ -68,6 +80,133 @@ static json tool_decompile_on_main(const json& params) {
             {"error", std::string("Exception: ") + error.what()},
         };
     }
+}
+
+static void add_generation_diagnostics(
+        json& result,
+        const pseudocode_gui::Snapshot& snapshot) {
+    if (!snapshot.generation.code.empty()) {
+        result["code"] = snapshot.generation.code;
+    }
+    if (!snapshot.generation.widget_titles.empty()) {
+        result["widget_titles"] = snapshot.generation.widget_titles;
+    }
+    if (!snapshot.generation.listing_preview.empty()) {
+        result["listing_preview"] = snapshot.generation.listing_preview;
+    }
+}
+
+static json decompile_result_from_snapshot(
+        const std::shared_ptr<DecompileCallState>& state,
+        bool ok,
+        const std::string& error) {
+    json result = {
+        {"addr", state->function_address == BADADDR
+            ? state->address_text
+            : utils::hex_str(state->function_address)},
+        {"ok", ok},
+    };
+    if (ok) {
+        result["pseudocode"] = state->snapshot.text();
+        result["lines"] = state->snapshot.document.lines.size();
+        if (state->snapshot.generation.displayed_callee) {
+            result["displayed"] = "callee";
+            result["displayed_name"] =
+                state->snapshot.generation.displayed_function_name;
+            result["displayed_addr"] = utils::hex_str(
+                state->snapshot.generation.displayed_function_address);
+        } else if (state->snapshot.generation.displayed_wrapper) {
+            result["displayed"] = "wrapper";
+            result["displayed_name"] =
+                state->snapshot.generation.displayed_function_name;
+            if (state->snapshot.generation.displayed_function_address
+                    != BADADDR) {
+                result["displayed_addr"] = utils::hex_str(
+                    state->snapshot.generation.displayed_function_address);
+            }
+        } else {
+            result["displayed"] = "requested";
+        }
+    } else {
+        result["error"] = error;
+        add_generation_diagnostics(result, state->snapshot);
+    }
+    return result;
+}
+
+static bool run_decompile_on_main(
+        const pseudocode_gui::UiCallback& callback,
+        std::string& error) {
+    const json result = idasync::execute_on_main_thread(
+        [callback]() {
+            std::string inner_error;
+            const bool ok = callback(inner_error);
+            return json{{"ok", ok}, {"error", inner_error}};
+        },
+        nullptr,
+        60.0);
+    error = result.value("error", std::string());
+    return result.value("ok", false);
+}
+
+static bool cleanup_decompile(
+        const std::shared_ptr<DecompileCallState>& state,
+        std::string& error) {
+    std::string generation_error;
+    const bool generation_settled = pseudocode_gui::wait_for_generation(
+        state->snapshot, 15.0, generation_error);
+    const json prepared = idasync::execute_on_main_thread(
+        [state]() {
+            bool needs_close = false;
+            std::string cleanup_error;
+            const bool ok = pseudocode_gui::prepare_cleanup(
+                state->snapshot, needs_close, cleanup_error);
+            return json{
+                {"ok", ok},
+                {"needs_close", needs_close},
+                {"error", cleanup_error},
+            };
+        }, nullptr, 60.0);
+    if (!prepared.value("ok", false)) {
+        error = prepared.value(
+            "error", std::string("Could not prepare pseudocode cleanup"));
+        return false;
+    }
+    if (!prepared.value("needs_close", false)) {
+        if (!generation_settled) error = generation_error;
+        return generation_settled;
+    }
+
+    const json submitted = idasync::execute_on_main_thread(
+        [state]() {
+            std::string cleanup_error;
+            const bool ok = pseudocode_gui::close_temporary(
+                state->snapshot, state->close_handle, cleanup_error);
+            return json{{"ok", ok}, {"error", cleanup_error}};
+        }, nullptr, 60.0);
+    if (!submitted.value("ok", false)) {
+        error = submitted.value(
+            "error", std::string("Could not close temporary pseudocode"));
+        return false;
+    }
+    if (!pseudocode_gui::wait_for_close(state->close_handle, 15.0, error)) {
+        return false;
+    }
+    const json restored = idasync::execute_on_main_thread(
+        [state]() {
+            std::string restore_error;
+            const bool ok = pseudocode_gui::restore_after_close(
+                state->close_handle, restore_error);
+            return json{{"ok", ok}, {"error", restore_error}};
+        }, nullptr, 60.0);
+    if (!restored.value("ok", false)) {
+        error = restored.value(
+            "error", std::string("Could not restore the previous IDA widget"));
+        return false;
+    }
+    state->close_handle.reset();
+    if (!generation_settled) error = generation_error;
+    return generation_settled;
 }
 
 static json tool_decompile(const json& params) {
@@ -79,11 +218,53 @@ static json tool_decompile(const json& params) {
         throw idasync::IDASyncError(
             "Timed out waiting for exclusive access to IDA's pseudocode UI");
     }
-    json params_copy = params;
-    return idasync::execute_on_main_thread(
-        [params = std::move(params_copy)]() {
-            return tool_decompile_on_main(params);
-        }, nullptr, 60.0);
+    const auto state = std::make_shared<DecompileCallState>();
+    json result;
+    try {
+        json params_copy = params;
+        result = idasync::execute_on_main_thread(
+            [params = std::move(params_copy), state]() {
+                return tool_decompile_resolve_on_main(params, state);
+            }, nullptr, 60.0);
+        if (result.value("ok", false)) {
+            std::string generation_error;
+            const bool opened = pseudocode_gui::open_generated(
+                state->function_address,
+                state->snapshot,
+                generation_error,
+                pseudocode_gui::OpenMode::reuse_existing,
+                pseudocode_gui::FinishPolicy::allow_callee,
+                run_decompile_on_main);
+            result = decompile_result_from_snapshot(
+                state, opened, generation_error);
+        }
+    } catch (const std::exception& exception) {
+        result = {
+            {"addr", params.value("addr", std::string())},
+            {"ok", false},
+            {"error", std::string("Exception: ") + exception.what()},
+        };
+    }
+
+    std::string cleanup_error;
+    try {
+        if (!cleanup_decompile(state, cleanup_error)) {
+            const std::string prefix = result.value("ok", false)
+                ? std::string()
+                : result.value("error", std::string()) + "; ";
+            result["ok"] = false;
+            result["error"] = prefix +
+                "Pseudocode viewer cleanup failed: " + cleanup_error;
+        }
+    } catch (const std::exception& exception) {
+        const std::string prefix = result.value("ok", false)
+            ? std::string()
+            : result.value("error", std::string()) + "; ";
+        result["ok"] = false;
+        result["error"] = prefix +
+            "Pseudocode viewer cleanup exception: " + exception.what();
+    }
+    return result;
 }
 
 class IdaFreePseudocodeAreaBackend final
@@ -116,10 +297,57 @@ public:
 
     void finish_item() {
         if (!usable_) return;
-        dispatch([](const std::shared_ptr<IdaFreePseudocodeAreaBackend>& self) {
-            self->snapshot_.clear();
-            return json::object();
+        std::string generation_error;
+        if (!pseudocode_gui::wait_for_generation(
+                snapshot_, 15.0, generation_error)) {
+            throw std::runtime_error(generation_error);
+        }
+        const json prepared = dispatch([](
+                const std::shared_ptr<IdaFreePseudocodeAreaBackend>& self) {
+            bool needs_close = false;
+            std::string cleanup_error;
+            const bool ok = pseudocode_gui::prepare_cleanup(
+                self->snapshot_, needs_close, cleanup_error);
+            return json{
+                {"ok", ok},
+                {"needs_close", needs_close},
+                {"error", cleanup_error},
+            };
         });
+        if (!prepared.value("ok", false)) {
+            throw std::runtime_error(prepared.value(
+                "error", std::string("Could not prepare pseudocode cleanup")));
+        }
+        if (prepared.value("needs_close", false)) {
+            const json submitted = dispatch([](
+                    const std::shared_ptr<IdaFreePseudocodeAreaBackend>& self) {
+                std::string cleanup_error;
+                const bool ok = pseudocode_gui::close_temporary(
+                    self->snapshot_, self->close_handle_, cleanup_error);
+                return json{{"ok", ok}, {"error", cleanup_error}};
+            });
+            if (!submitted.value("ok", false)) {
+                throw std::runtime_error(submitted.value(
+                    "error", std::string("Could not close temporary pseudocode")));
+            }
+            std::string wait_error;
+            if (!pseudocode_gui::wait_for_close(
+                    close_handle_, 15.0, wait_error)) {
+                throw std::runtime_error(wait_error);
+            }
+            const json restored = dispatch([](
+                    const std::shared_ptr<IdaFreePseudocodeAreaBackend>& self) {
+                std::string restore_error;
+                const bool ok = pseudocode_gui::restore_after_close(
+                    self->close_handle_, restore_error);
+                return json{{"ok", ok}, {"error", restore_error}};
+            });
+            if (!restored.value("ok", false)) {
+                throw std::runtime_error(restored.value(
+                    "error", std::string("Could not restore the previous IDA widget")));
+            }
+            close_handle_.reset();
+        }
         before_.lines.clear();
         trace("item cleanup complete");
     }
@@ -161,15 +389,26 @@ public:
             rename_tool::PseudocodeDocument& document,
             std::string& error) override {
         trace("pseudocode open request");
-        const json response = dispatch([function_address](
-                const std::shared_ptr<IdaFreePseudocodeAreaBackend>& self) {
-            std::string open_error;
-            const bool opened = pseudocode_gui::open(
-                function_address, self->snapshot_, open_error);
-            return json{{"ok", opened}, {"error", open_error}};
-        });
-        if (!response.value("ok", false)) {
-            error = response.value("error", "Pseudocode generation failed");
+        const auto run_on_main = [this](
+                const pseudocode_gui::UiCallback& callback,
+                std::string& inner_error) {
+            const json response = dispatch([&callback](
+                    const std::shared_ptr<IdaFreePseudocodeAreaBackend>&) {
+                std::string callback_error;
+                const bool ok = callback(callback_error);
+                return json{{"ok", ok}, {"error", callback_error}};
+            });
+            inner_error = response.value("error", std::string());
+            return response.value("ok", false);
+        };
+        if (!pseudocode_gui::open_generated(
+                function_address,
+                snapshot_,
+                error,
+                pseudocode_gui::OpenMode::temporary,
+                pseudocode_gui::FinishPolicy::exact_function,
+                run_on_main)) {
+            if (error.empty()) error = "Pseudocode generation failed";
             return false;
         }
         function_address_ = function_address;
@@ -344,6 +583,7 @@ private:
     std::string action_;
     std::string scope_;
     rename_tool::PseudocodeDocument before_;
+    pseudocode_gui::WidgetCloseHandle close_handle_;
     pseudocode_gui::Snapshot snapshot_;
 };
 
@@ -444,7 +684,9 @@ void register_decompiler_tools(McpProtocol& mcp) {
     mcp.register_tool(
         {"decompile",
          "Generate and read function pseudocode in IDA Free through the hx:GenPseudo GUI action "
-         "and ordinary custom-viewer APIs.",
+         "and ordinary custom-viewer APIs. A tiny wrapper may return its callee listing "
+         "(displayed=callee) or the wrapper under a Hex-Rays prototype alias "
+         "(displayed=wrapper). Failures include a distinct code plus widget titles and listing lines.",
          SchemaBuilder()
              .string_prop("addr", "Function address (hex or decimal)")
              .build()},

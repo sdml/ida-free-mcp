@@ -3,6 +3,7 @@
 #endif
 
 #include "registry.h"
+#include "call_targets.h"
 #include "../utils.h"
 #include "../dialog_suppress.h"
 
@@ -50,6 +51,22 @@ static json get_func_info_optional(ea_t addr) {
         {"name", name.c_str()},
         {"size", utils::hex_str(fn->end_ea - fn->start_ea)},
     };
+}
+
+// Call targets are IDA's linear xref destinations (xb.to), never insn.ops[].addr.
+// On segmented IDBs, op.addr is a CS:offset; get_func(offset) can snap onto an
+// unrelated function whose linear range happens to contain that number.
+static std::vector<ea_t> function_call_targets(func_t* fn) {
+    std::vector<call_targets::OutgoingXref> xrefs;
+    ea_t cur = fn->start_ea;
+    while (cur < fn->end_ea && cur != BADADDR) {
+        xrefblk_t xb;
+        for (bool ok = xb.first_from(cur, XREF_FAR); ok; ok = xb.next_from()) {
+            xrefs.push_back({cur, xb.to, static_cast<int>(xb.type)});
+        }
+        cur = next_head(cur, fn->end_ea);
+    }
+    return call_targets::unique_call_targets(fn->start_ea, fn->end_ea, xrefs);
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -283,43 +300,21 @@ static json tool_callees(const json& params) {
             }
 
             json callees_arr = json::array();
-            std::set<ea_t> seen;
             bool more_flag = false;
-
-            ea_t cur = fn->start_ea;
-            while (cur < fn->end_ea && cur != BADADDR) {
-                insn_t insn;
-                if (decode_insn(&insn, cur) > 0) {
-                    if (is_call_insn(insn)) {
-                        ea_t target = BADADDR;
-                        // Extract call target from first operand
-                        const op_t& op = insn.ops[0];
-                        if (op.type == o_near || op.type == o_far) {
-                            target = op.addr;
-                        } else if (op.type == o_mem) {
-                            target = op.addr;
-                        }
-
-                        if (target != BADADDR && seen.find(target) == seen.end()) {
-                            seen.insert(target);
-                            if (static_cast<int>(callees_arr.size()) >= limit) {
-                                more_flag = true;
-                            } else {
-                                qstring callee_name;
-                                get_name(&callee_name, target);
-                                func_t* callee_fn = get_func(target);
-                                std::string type_str = callee_fn ? "internal" : "external";
-
-                                callees_arr.push_back({
-                                    {"addr", utils::hex_str(target)},
-                                    {"name", callee_name.c_str()},
-                                    {"type", type_str},
-                                });
-                            }
-                        }
-                    }
+            const auto targets = function_call_targets(fn);
+            for (ea_t target : targets) {
+                if (static_cast<int>(callees_arr.size()) >= limit) {
+                    more_flag = true;
+                    break;
                 }
-                cur = next_head(cur, fn->end_ea);
+                qstring callee_name;
+                get_name(&callee_name, target);
+                func_t* callee_fn = get_func(target);
+                callees_arr.push_back({
+                    {"addr", utils::hex_str(target)},
+                    {"name", callee_name.c_str()},
+                    {"type", callee_fn ? "internal" : "external"},
+                });
             }
 
             results.push_back({
@@ -874,63 +869,44 @@ static json tool_callgraph(const json& params) {
                 func_t* fn = get_func(cur_ea);
                 if (!fn) continue;
 
-                // Find callees
                 int edge_count_this_func = 0;
-                ea_t ea = fn->start_ea;
                 std::set<ea_t> seen_targets;
+                for (ea_t target : function_call_targets(fn)) {
+                    func_t* target_fn = get_func(target);
+                    target = call_targets::callgraph_node_ea(
+                        target, target_fn ? target_fn->start_ea : BADADDR);
 
-                while (ea < fn->end_ea && ea != BADADDR) {
-                    insn_t insn;
-                    if (decode_insn(&insn, ea) > 0 && is_call_insn(insn)) {
-                        ea_t target = BADADDR;
-                        const op_t& op = insn.ops[0];
-                        if (op.type == o_near || op.type == o_far) {
-                            target = op.addr;
-                        } else if (op.type == o_mem) {
-                            target = op.addr;
-                        }
+                    if (!seen_targets.insert(target).second) continue;
 
-                        func_t* target_fn = (target != BADADDR) ? get_func(target) : nullptr;
-                        if (target_fn) {
-                            target = target_fn->start_ea;
-                        }
-
-                        if (target != BADADDR && seen_targets.find(target) == seen_targets.end()) {
-                            seen_targets.insert(target);
-
-                            if (edge_count_this_func >= max_edges_per_func) {
-                                per_func_capped = true;
-                                continue;
-                            }
-
-                            if (static_cast<int>(edges_arr.size()) >= max_edges) {
-                                truncated = true;
-                                limit_reason = "max_edges";
-                                goto done;
-                            }
-
-                            edges_arr.push_back({
-                                {"from", utils::hex_str(cur_ea)},
-                                {"to", utils::hex_str(target)},
-                                {"type", "call"},
-                            });
-                            edge_count_this_func++;
-
-                            // Add target node if new
-                            if (nodes.find(target) == nodes.end()) {
-                                if (static_cast<int>(nodes.size()) >= max_nodes) {
-                                    truncated = true;
-                                    limit_reason = "max_nodes";
-                                    goto done;
-                                }
-                                qstring target_name;
-                                get_name(&target_name, target);
-                                nodes[target] = {target, target_name.c_str(), depth + 1};
-                                bfs_queue.push({target, depth + 1});
-                            }
-                        }
+                    if (edge_count_this_func >= max_edges_per_func) {
+                        per_func_capped = true;
+                        continue;
                     }
-                    ea = next_head(ea, fn->end_ea);
+
+                    if (static_cast<int>(edges_arr.size()) >= max_edges) {
+                        truncated = true;
+                        limit_reason = "max_edges";
+                        goto done;
+                    }
+
+                    edges_arr.push_back({
+                        {"from", utils::hex_str(cur_ea)},
+                        {"to", utils::hex_str(target)},
+                        {"type", "call"},
+                    });
+                    edge_count_this_func++;
+
+                    if (nodes.find(target) == nodes.end()) {
+                        if (static_cast<int>(nodes.size()) >= max_nodes) {
+                            truncated = true;
+                            limit_reason = "max_nodes";
+                            goto done;
+                        }
+                        qstring target_name;
+                        get_name(&target_name, target);
+                        nodes[target] = {target, target_name.c_str(), depth + 1};
+                        bfs_queue.push({target, depth + 1});
+                    }
                 }
             }
             done:

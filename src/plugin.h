@@ -1,4 +1,3 @@
 #pragma once
 
-// Plugin version
-#define IDA_MCP_VERSION "1.1.4"
+#include "ida_mcp_version.h"

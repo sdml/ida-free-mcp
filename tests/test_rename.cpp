@@ -224,16 +224,17 @@ TEST_CASE("identifier validation rejects malformed names and language keywords")
 
 TEST_SUITE("IDA Free pseudocode local renames") {
 
-TEST_CASE("schema exposes all six operations and describes their backends") {
+TEST_CASE("schema exposes all seven operations and describes their backends") {
     const json schema = rename_tool::input_schema();
     const json& properties = schema["properties"]["batch"]["properties"];
     CHECK(properties.contains("func"));
     CHECK(properties.contains("data"));
     CHECK(properties.contains("enum"));
+    CHECK(properties.contains("enum_member"));
     CHECK(properties.contains("struct"));
     CHECK(properties.contains("stack"));
     CHECK(properties.contains("local"));
-    CHECK(properties.size() == 6);
+    CHECK(properties.size() == 7);
     CHECK(schema["properties"]["batch"]["additionalProperties"] == false);
 
     const json& local_object = properties["local"]["anyOf"][1];
@@ -252,6 +253,12 @@ TEST_CASE("schema exposes all six operations and describes their backends") {
     CHECK(enum_object["required"] == json::array({"old", "name"}));
     CHECK(enum_object["additionalProperties"] == false);
     CHECK(std::string(properties["enum"]["description"]).find("enum-type")
+          != std::string::npos);
+
+    const json& enum_member_object = properties["enum_member"]["anyOf"][1];
+    CHECK(enum_member_object["required"] == json::array({"enum", "old", "name"}));
+    CHECK(enum_member_object["additionalProperties"] == false);
+    CHECK(std::string(properties["enum_member"]["description"]).find("enum-member")
           != std::string::npos);
 }
 
@@ -498,7 +505,7 @@ TEST_CASE("GUI failure modes have explicit results") {
 
 TEST_SUITE("unified rename batches") {
 
-TEST_CASE("mixed function data enum struct stack and local batch dispatches every operation") {
+TEST_CASE("mixed function data enum enum_member struct stack and local batch dispatches every operation") {
     auto backend = backend_with(pseudocode({
         "int baseSideSpeeda;",
         "baseSideSpeeda = baseSideSpeed;",
@@ -506,6 +513,7 @@ TEST_CASE("mixed function data enum struct stack and local batch dispatches ever
     int function_calls = 0;
     int data_calls = 0;
     int enum_calls = 0;
+    int enum_member_calls = 0;
     int struct_calls = 0;
     int stack_calls = 0;
     rename_tool::RenameBatchHandlers handlers;
@@ -521,6 +529,11 @@ TEST_CASE("mixed function data enum struct stack and local batch dispatches ever
         ++enum_calls;
         return json{{"old", item["old"]}, {"name", item["name"]},
                     {"ok", true}, {"persisted", true}};
+    };
+    handlers.enum_member = [&](const json& item, size_t) {
+        ++enum_member_calls;
+        return json{{"enum", item["enum"]}, {"old", item["old"]},
+                    {"name", item["name"]}, {"ok", true}, {"persisted", true}};
     };
     handlers.struct_member = [&](const json& item, size_t) {
         ++struct_calls;
@@ -540,6 +553,8 @@ TEST_CASE("mixed function data enum struct stack and local batch dispatches ever
         {"func", {{"addr", "0x401000"}, {"name", "renamed_func"}}},
         {"data", json::array({{{"old", "global_1"}, {"new", "renamed_global"}}})},
         {"enum", {{"old", "WeaponMode"}, {"name", "ProjectileMode"}}},
+        {"enum_member", {{"enum", "PathFlags"}, {"old", "SmNorthWall"},
+                         {"name", "PathNorthWall"}}},
         {"struct", {{"struct", "WeaponInfo"}, {"old", "field_4"},
                     {"name", "damage"}}},
         {"stack", {{"addr", "0xA3A80"}, {"old", "var_8"}, {"name", "saved_value"}}},
@@ -551,11 +566,15 @@ TEST_CASE("mixed function data enum struct stack and local batch dispatches ever
     CHECK(function_calls == 1);
     CHECK(data_calls == 1);
     CHECK(enum_calls == 1);
+    CHECK(enum_member_calls == 1);
     CHECK(struct_calls == 1);
     CHECK(stack_calls == 1);
     CHECK(result["func"][0]["ok"] == true);
     CHECK(result["data"][0]["ok"] == true);
     CHECK(result["enum"][0]["ok"] == true);
+    CHECK(result["enum_member"][0]["ok"] == true);
+    CHECK(result["enum_member"][0]["old"] == "SmNorthWall");
+    CHECK(result["enum_member"][0]["name"] == "PathNorthWall");
     CHECK(result["struct"][0]["ok"] == true);
     CHECK(result["stack"][0]["ok"] == true);
     CHECK_FALSE(result["stack"][0].contains("decompiler"));
@@ -668,6 +687,13 @@ TEST_CASE("malformed items and unsupported categories are never ignored") {
     CHECK(malformed["local"][0]["backend"] == "ida_free_gui");
     CHECK(std::string(malformed["local"][0]["error"]).find("missing required field 'name'")
           != std::string::npos);
+
+    const json malformed_enum_member = rename_tool::execute_batch(
+        {{"batch", {{"enum_member", {{{"enum", "PathFlags"}, {"name", "PathNorthWall"}}}}}}},
+        handlers);
+    CHECK(malformed_enum_member["enum_member"][0]["ok"] == false);
+    CHECK(malformed_enum_member["enum_member"][0]["error"].get<std::string>().find(
+              "missing required field 'old'") != std::string::npos);
 
     const json malformed_struct = rename_tool::execute_batch(
         {{"batch", {{"struct", {{{"struct", "WeaponInfo"}, {"name", "damage"}}}}}}},

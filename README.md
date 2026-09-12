@@ -32,7 +32,7 @@ For other clients (Claude Desktop, Cursor, Windsurf, etc.), add to your MCP conf
 
 ### Multiple IDA instances
 
-Multiple IDA sessions can run MCP simultaneously — the port auto-increments if already in use (up to 10 attempts). Each instance writes its port, PID, and IDB path to `~/.ida-mcp/instances/<pid>.json`. Stale files from crashed sessions are cleaned up automatically.
+Multiple IDA sessions can run MCP simultaneously — the port auto-increments if already in use (up to 10 attempts). Each instance writes its port, PID, IDB path, and plugin version to `~/.ida-mcp/instances/<pid>.json`. Stale files from crashed sessions are cleaned up automatically.
 
 ### Environment variables
 
@@ -75,7 +75,11 @@ cmake -S . -B build/plugin -DBUILD_PLUGIN=ON -DBUILD_TESTS=OFF -DIDASDK=/path/to
 cmake --build build/plugin --config Release
 ```
 
-The local Windows artifact is `build/windows-x64/plugin/Release/ida_mcp.dll`. Copy it to IDA Free's `plugins/` directory only while IDA is stopped. The release workflow publishes that binary as `ida_mcp-windows-x64.dll`.
+The local Windows artifact is `build/windows-x64/plugin/Release/ida_mcp.dll`. Copy it to IDA Free's `plugins/` directory only while IDA is stopped. The release workflow publishes a versioned binary such as `ida_mcp-v<version>-windows-x64.dll`.
+
+### Versioning
+
+`VERSION` is the semantic `MAJOR.MINOR.PATCH` number. Bump it only immediately before push or release. While a feature or fix is in progress, put lowercase letters in `VERSION_SUFFIX` (`a`, `b`, `aa`, …) so IDA's load message, the Plugins menu, MCP `initialize` `serverInfo.version`, and `~/.ida-mcp/instances/<pid>.json` show `1.0.4a` without changing the real version. Increment the suffix on each local plugin rebuild you need to distinguish; clear `VERSION_SUFFIX` when you bump `VERSION` for push. The release workflow requires an empty suffix, matches the tag to `VERSION`, and publishes versioned artifact filenames.
 
 Pre-built binaries are available on the [releases page](https://github.com/0xshlomil/ida-free-mcp/releases).
 
@@ -95,7 +99,7 @@ All IDA SDK and widget operations are marshalled to IDA's main thread with heap-
 
 ## Tools & Resources
 
-**37 tools** organized into 7 groups. Pure validation and batch orchestration may run on an MCP worker; every operation that touches IDA state or widgets runs on IDA's main thread.
+**39 tools** organized into 7 groups. Pure validation and batch orchestration may run on an MCP worker; every operation that touches IDA state or widgets runs on IDA's main thread.
 
 | Group | Tools |
 |---|---|
@@ -103,11 +107,11 @@ All IDA SDK and widget operations are marshalled to IDA's main thread with heap-
 | **Analysis** | `disasm`, `xrefs_to`, `xrefs_to_field`, `callees`, `callgraph`, `basic_blocks`, `find`, `find_bytes`, `export_funcs` |
 | **Memory** | `get_bytes`, `get_string`, `get_int`, `get_global_value`, `patch`, `put_int` |
 | **Modify** | `set_comments`, `rename`, `patch_asm`, `define_func`, `define_code`, `undefine` |
-| **Types** | `declare_type`, `read_struct`, `search_structs`, `set_type` |
+| **Types** | `declare_type`, `read_struct`, `search_structs`, `read_enum`, `search_enums`, `set_type` |
 | **Stack** | `stack_frame`, `declare_stack`, `delete_stack` |
 | **Pseudocode GUI** | `decompile`, `pseudocode_area`, `debug_mode` |
 
-`decompile` uses the IDA Free pseudocode GUI and reads its custom viewer. It navigates a healthy existing pseudocode tab in place when possible and invokes `hx:GenPseudo` only when a view must be generated. This prevents repeated analysis calls from accumulating one tab per function. Existing user-created pseudocode tabs are never closed automatically. The tool does not initialize or call the programmatic Hex-Rays SDK interface.
+`decompile` uses the IDA Free pseudocode GUI and reads its custom viewer. It may read an exact matching user-opened pseudocode tab without activating or navigating it; otherwise it navigates to a stable disassembly view, then invokes `hx:GenPseudo` on a later UI turn (IDA accepts one `process_ui_action()` per request, and F5 is refused unless disassembly of the requested function is current and no MCP-owned teardown is pending). It keeps failure-dialog suppression active through a post-action idle barrier, reads the exact new MCP-owned viewer, and closes that temporary viewer after success or failure. If F5 on a tiny wrapper produces the callee listing, the result includes that listing and `displayed: "callee"`. If Hex-Rays shows the wrapper under a different prototype name and no banner, the result is `displayed: "wrapper"` with that prototype as `displayed_name` instead of an identity failure. Generation failures include a distinct `code` plus `widget_titles` and `listing_preview`. Cleanup waits for IDA's deferred widget teardown and restores the previously active widget in a later UI request when it still exists. Existing user-created pseudocode tabs are never repurposed or closed automatically. The tool does not initialize or call the programmatic Hex-Rays SDK interface. See [`docs/manual-pseudocode-viewer-regression.md`](docs/manual-pseudocode-viewer-regression.md) for the GUI tab-count regression procedure.
 
 ### Renaming enums, structure fields, and pseudocode locals in IDA Free
 
@@ -129,6 +133,27 @@ Named enum types can be renamed through IDA's ordinary persistent type system:
 The operation accepts enum types only, rejects invalid identifiers and collisions with any
 existing named type, and verifies the rename by reloading the enum under the new name and
 checking its stable type ID.
+
+Named enum members can be listed with `read_enum` / `search_enums` and renamed in place with
+`batch.enum_member`. This keeps the enum type and member values; it does not recreate the type:
+
+```json
+{
+  "batch": {
+    "enum_member": [
+      {
+        "enum": "PathFlags",
+        "old": "SmNorthWall",
+        "name": "PathNorthWall"
+      }
+    ]
+  }
+}
+```
+
+Each result identifies the enum and member, reports the member index and value, and sets
+`persisted` and `verified` only after reloading the named enum and confirming the new member
+name, the old name is gone, and the value is unchanged.
 
 The unified `rename` tool can persistently rename a direct member of a named structure or union
 through IDA's ordinary type system. This operation does not require the Hex-Rays SDK:
@@ -168,9 +193,9 @@ The unified `rename` tool distinguishes IDA stack-frame members from pseudocode 
 }
 ```
 
-For each local item, the plugin serializes access to IDA's UI, opens the function with `hx:GenPseudo`, finds the exact whole-identifier declaration, moves the custom-viewer cursor there, invokes `hx:Rename` (or IDA's ordinary `Rename` action), and semantically answers IDA's identifier prompt. It immediately verifies the refreshed view, but defers destructive close/reopen persistence checks until the local category has finished. Results report `ok: true` only when the requested name remains present after that check and include `backend: "ida_free_gui"`, `lvar_changed`, `verified`, `persisted`, the normalized function address, and a detailed error on failure.
+For each local item, the plugin serializes access to IDA's UI, opens the function in an MCP-owned temporary viewer with `hx:GenPseudo`, finds the exact whole-identifier declaration, moves the custom-viewer cursor there, invokes `hx:Rename` (or IDA's ordinary `Rename` action), and semantically answers IDA's identifier prompt. It immediately verifies the refreshed view, closes the per-item temporary, and defers the dedicated close/reopen persistence check until the local category has finished. Results report `ok: true` only when the requested name remains present after that check and include `backend: "ida_free_gui"`, `lvar_changed`, `verified`, `persisted`, the normalized function address, and a detailed error on failure.
 
-One batch uses a single GUI backend and processes local items sequentially. Every item gets independent open, resolution, submit, refresh, result, and cleanup stages. Successful items are then grouped by function and receive one shared persistence close/reopen, preserving mixed-result ordering while avoiding repeated teardown of the same Hex-Rays view. An ambiguous or missing name is a per-item error and does not prevent later items from running. A main-thread timeout marks the GUI session unusable, so later items fail without queuing more work behind a stalled UI. Diagnostic stage messages are written to IDA's output window with the batch item index, address, and requested rename.
+One batch uses a single GUI backend and processes local items sequentially. Every item gets independent open, resolution, submit, refresh, result, temporary-viewer close, and active-widget restoration stages. Successful items are then grouped by function and receive one shared persistence close/reopen, preserving mixed-result ordering while avoiding repeated persistence verification for the same function. An ambiguous or missing name is a per-item error and does not prevent later items from running. A main-thread timeout marks the GUI session unusable, so later items fail without queuing more work behind a stalled UI. Diagnostic stage messages are written to IDA's output window with the batch item index, address, and requested rename.
 
 Pseudocode widget closure is deferred inside IDA even after `close_widget()` returns. Before closing, the plugin explicitly activates an existing IDA disassembly widget, forces address navigation with `UIJMP_IDAVIEW`, and verifies in the following UI request that pseudocode is no longer current. It then waits for the matching `ui_widget_invisible` notification and for a queued idle-loop barrier before navigating or invoking `hx:GenPseudo` again. The shared pseudocode GUI gate remains held for this entire quiescence period. This prevents a global jump from being routed through Hex-Rays' stale current-view context while that context is being destroyed.
 

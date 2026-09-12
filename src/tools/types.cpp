@@ -273,6 +273,141 @@ static json tool_search_structs(const json& params) {
 }
 
 // ═══════════════════════════════════════════════════════════════════
+// read_enum
+// ═══════════════════════════════════════════════════════════════════
+
+static json tool_read_enum(const json& params) {
+    auto queries = utils::normalize_dict_list(
+        params.value("queries", json()),
+        nullptr);
+
+    json results = json::array();
+    for (const auto& query : queries) {
+        std::string enum_name = query.value("enum", "");
+        if (enum_name.empty()) {
+            enum_name = query.value("name", "");
+        }
+
+        try {
+            if (enum_name.empty()) {
+                results.push_back({
+                    {"enum", nullptr},
+                    {"members", nullptr},
+                    {"error", "No enum name provided"},
+                });
+                continue;
+            }
+
+            tinfo_t tif;
+            if (!tif.get_named_type(nullptr, enum_name.c_str())) {
+                results.push_back({
+                    {"enum", enum_name},
+                    {"members", nullptr},
+                    {"error", "Enum not found: " + enum_name},
+                });
+                continue;
+            }
+
+            if (!tif.is_enum()) {
+                results.push_back({
+                    {"enum", enum_name},
+                    {"members", nullptr},
+                    {"error", "Named type is not an enum: " + enum_name},
+                });
+                continue;
+            }
+
+            enum_type_data_t details;
+            if (!tif.get_enum_details(&details)) {
+                results.push_back({
+                    {"enum", enum_name},
+                    {"members", nullptr},
+                    {"error", "Failed to get enum details"},
+                });
+                continue;
+            }
+
+            json members = json::array();
+            for (size_t i = 0; i < details.size(); ++i) {
+                const edm_t& member = details[i];
+                const tid_t member_tid = tif.get_edm_tid(i);
+                json entry = {
+                    {"index", static_cast<int>(i)},
+                    {"name", member.name.c_str()},
+                    {"value", utils::hex_str(static_cast<ea_t>(member.value))},
+                };
+                if (member_tid != BADADDR) {
+                    entry["tid"] = utils::hex_str(member_tid);
+                }
+                if (!member.cmt.empty()) {
+                    entry["comment"] = member.cmt.c_str();
+                }
+                members.push_back(std::move(entry));
+            }
+
+            results.push_back({
+                {"enum", enum_name},
+                {"tid", utils::hex_str(tif.get_tid())},
+                {"is_bitmask", tif.is_bitmask_enum()},
+                {"width", tif.get_enum_width()},
+                {"members", members},
+                {"error", nullptr},
+            });
+        } catch (const std::exception& e) {
+            results.push_back({
+                {"enum", enum_name},
+                {"members", nullptr},
+                {"error", e.what()},
+            });
+        }
+    }
+    return results;
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// search_enums
+// ═══════════════════════════════════════════════════════════════════
+
+static json tool_search_enums(const json& params) {
+    std::string filter = params.value("filter", "");
+    std::string filter_lower = utils::to_lower(filter);
+
+    json results = json::array();
+    uint32_t ordinal_limit = get_ordinal_limit(nullptr);
+
+    for (uint32_t ord = 1; ord < ordinal_limit; ++ord) {
+        tinfo_t tif;
+        if (!tif.get_numbered_type(nullptr, ord)) continue;
+        if (!tif.is_enum()) continue;
+
+        qstring tname;
+        tif.get_type_name(&tname);
+        std::string name = tname.c_str();
+
+        if (!filter.empty()) {
+            std::string name_lower = utils::to_lower(name);
+            if (name_lower.find(filter_lower) == std::string::npos) continue;
+        }
+
+        enum_type_data_t details;
+        int member_count = 0;
+        if (tif.get_enum_details(&details)) {
+            member_count = static_cast<int>(details.size());
+        }
+
+        results.push_back({
+            {"name", name},
+            {"tid", utils::hex_str(tif.get_tid())},
+            {"width", tif.get_enum_width()},
+            {"is_bitmask", tif.is_bitmask_enum()},
+            {"member_count", member_count},
+            {"ordinal", static_cast<int>(ord)},
+        });
+    }
+    return results;
+}
+
+// ═══════════════════════════════════════════════════════════════════
 // set_type
 // ═══════════════════════════════════════════════════════════════════
 
@@ -443,6 +578,36 @@ void register_type_tools(McpProtocol& mcp) {
              .string_prop("filter", "Filter string for struct names")
              .build()},
         ida_sync_tool(tool_search_structs)
+    );
+
+    mcp.register_tool(
+        {"read_enum",
+         "Read a named enum type and its members without recreating the type",
+         SchemaBuilder()
+             .prop("queries", {
+                 {"anyOf", json::array({
+                     {{"type", "array"}, {"items", {{"type", "object"}, {"properties", {
+                         {"enum", {{"type", "string"}, {"description", "Named enum type"}}},
+                         {"name", {{"type", "string"}, {"description", "Named enum type (alias of enum)"}}},
+                     }}}}},
+                     {{"type", "object"}, {"properties", {
+                         {"enum", {{"type", "string"}, {"description", "Named enum type"}}},
+                         {"name", {{"type", "string"}, {"description", "Named enum type (alias of enum)"}}},
+                     }}},
+                 })},
+                 {"description", "Enum read request(s)"},
+             })
+             .build()},
+        ida_sync_tool(tool_read_enum)
+    );
+
+    mcp.register_tool(
+        {"search_enums",
+         "Search named enum types by name (case-insensitive substring match)",
+         SchemaBuilder()
+             .string_prop("filter", "Filter string for enum type names")
+             .build()},
+        ida_sync_tool(tool_search_enums)
     );
 
     mcp.register_tool(

@@ -1,5 +1,42 @@
 cmake_minimum_required(VERSION 3.16)
-project(ida_mcp VERSION 1.1.4 LANGUAGES CXX)
+
+# VERSION is the semantic plugin version (MAJOR.MINOR.PATCH). Bump it only
+# immediately before push/release. VERSION_SUFFIX holds optional lowercase
+# letters shown in IDA/MCP identity strings so a local rebuild can be verified
+# without changing the real version (`1.0.4a`). Clear the suffix before push.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" IDA_MCP_VERSION LIMIT_COUNT 1)
+string(STRIP "${IDA_MCP_VERSION}" IDA_MCP_VERSION)
+if(NOT IDA_MCP_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR "VERSION must contain a semantic version in X.Y.Z form")
+endif()
+
+set(IDA_MCP_VERSION_SUFFIX "")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION_SUFFIX")
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION_SUFFIX" _ida_mcp_suffix_lines)
+    if(_ida_mcp_suffix_lines)
+        list(GET _ida_mcp_suffix_lines 0 IDA_MCP_VERSION_SUFFIX)
+        string(STRIP "${IDA_MCP_VERSION_SUFFIX}" IDA_MCP_VERSION_SUFFIX)
+    endif()
+endif()
+if(IDA_MCP_VERSION_SUFFIX AND NOT IDA_MCP_VERSION_SUFFIX MATCHES "^[a-z]+$")
+    message(FATAL_ERROR
+        "VERSION_SUFFIX must be empty or lowercase letters (got '${IDA_MCP_VERSION_SUFFIX}')")
+endif()
+set(IDA_MCP_VERSION_DISPLAY "${IDA_MCP_VERSION}${IDA_MCP_VERSION_SUFFIX}")
+message(STATUS "IDA MCP version: ${IDA_MCP_VERSION_DISPLAY}")
+
+project(ida_mcp VERSION "${IDA_MCP_VERSION}" LANGUAGES CXX)
+
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/VERSION"
+    "${CMAKE_CURRENT_SOURCE_DIR}/VERSION_SUFFIX"
+)
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ida_mcp_version.h.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/ida_mcp_version.h"
+    @ONLY
+)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -38,9 +75,12 @@ if(BUILD_PLUGIN)
         src/utils.cpp
         src/tools/core.cpp
         src/tools/analysis.cpp
+        src/tools/call_targets.cpp
         src/tools/memory.cpp
         src/tools/modify.cpp
         src/tools/pseudocode_gui.cpp
+        src/tools/pseudocode_lifecycle.cpp
+        src/tools/pseudocode_identity.cpp
         src/tools/pseudocode_area_common.cpp
         src/tools/rename_common.cpp
         src/tools/types.cpp
@@ -70,6 +110,7 @@ if(BUILD_PLUGIN)
         ${IDASDK_INCLUDE_DIRS}
         ${CMAKE_CURRENT_SOURCE_DIR}/deps
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_BINARY_DIR}/generated
     )
 
     target_compile_definitions(ida_mcp PRIVATE
@@ -122,23 +163,31 @@ if(BUILD_TESTS)
         tests/test_main.cpp
         tests/test_jsonrpc.cpp
         tests/test_rename.cpp
+        tests/test_pseudocode_identity.cpp
+        tests/test_pseudocode_lifecycle.cpp
         tests/test_pseudocode_area.cpp
         tests/test_server.cpp
         tests/test_sync.cpp
         tests/test_utils.cpp
+        tests/test_call_targets.cpp
+        tests/test_version_stamp.cpp
         # Sources under test (IDA-independent parts)
         src/jsonrpc.cpp
         src/mcp.cpp
         src/server.cpp
         src/sync.cpp
         src/tools/rename_common.cpp
+        src/tools/pseudocode_lifecycle.cpp
+        src/tools/pseudocode_identity.cpp
         src/tools/pseudocode_area_common.cpp
+        src/tools/call_targets.cpp
         src/utils.cpp
     )
 
     target_include_directories(ida_mcp_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/deps
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_BINARY_DIR}/generated
     )
 
     target_compile_definitions(ida_mcp_tests PRIVATE
