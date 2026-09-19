@@ -3,6 +3,8 @@
 #endif
 
 #include "registry.h"
+#include "enum_member_common.h"
+#include "rename_common.h"
 #include "../utils.h"
 
 #ifndef IDA_MCP_TESTING
@@ -21,6 +23,127 @@
 using namespace mcp;
 
 #ifndef IDA_MCP_TESTING
+
+// ═══════════════════════════════════════════════════════════════════
+// add_enum_member
+// ═══════════════════════════════════════════════════════════════════
+
+static std::string describe_tinfo_error(tinfo_code_t code) {
+    switch (code) {
+        case TERR_SAVE_ERROR: return "failed to save the named type";
+        case TERR_BAD_NAME: return "IDA rejected the member name";
+        case TERR_BAD_ARG: return "IDA rejected the add arguments";
+        case TERR_BAD_VALUE: return "IDA rejected the member value";
+        case TERR_BAD_BMASK: return "IDA rejected the bitmask group";
+        case TERR_BAD_MSKVAL: return "the member value is not covered by the bitmask";
+        case TERR_DUPNAME: return "another member already has that name";
+        case TERR_ALIEN_NAME: return "the member name is already used by another enum";
+        case TERR_STOCK: return "stock type information cannot be modified";
+        case TERR_BAD_SERIAL: return "the enum value already has too many serials";
+        default: {
+            const char* detail = tinfo_errstr(code);
+            return detail != nullptr && detail[0] != '\0'
+                ? std::string(detail)
+                : std::string("unknown type-system error");
+        }
+    }
+}
+
+static json add_enum_member_item(const enum_member_tool::ParsedItem& item) {
+    json result = {
+        {"enum", item.enum_name},
+        {"name", item.name},
+        {"value", utils::hex_str(static_cast<ea_t>(item.value))},
+        {"ok", false},
+        {"backend", "ida_type_system"},
+        {"member_added", false},
+        {"persisted", false},
+        {"verified", false},
+        {"error", nullptr},
+    };
+    if (item.has_comment) result["comment"] = item.comment;
+    if (item.has_bmask) result["bmask"] = utils::hex_str(static_cast<ea_t>(item.bmask));
+
+    if (!rename_tool::is_valid_identifier(item.name) || !is_ident(item.name.c_str())) {
+        result["error"] = "Invalid enum member identifier: '" + item.name + "'";
+        return result;
+    }
+
+    const tid_t enum_tid = get_named_type_tid(item.enum_name.c_str());
+    if (enum_tid == BADADDR) {
+        result["error"] = "Named enum type not found: " + item.enum_name;
+        return result;
+    }
+
+    tinfo_t enum_tif;
+    if (!enum_tif.get_type_by_tid(enum_tid) || !enum_tif.is_enum()) {
+        result["error"] = "Named type is not an enum: " + item.enum_name;
+        return result;
+    }
+    result["tid"] = utils::hex_str(enum_tid);
+
+    edm_t existing;
+    if (enum_tif.get_edm(&existing, item.name.c_str()) >= 0) {
+        result["error"] = "Enum member name collision: '" + item.name +
+            "' already exists in " + item.enum_name;
+        return result;
+    }
+
+    const tid_t named_tid = get_named_type_tid(item.name.c_str());
+    if (named_tid != BADADDR) {
+        result["error"] = "Enum member name collision: '" + item.name +
+            "' is already used by a named type or enumerator";
+        return result;
+    }
+
+    if (item.has_bmask && !enum_tif.is_bitmask_enum()) {
+        result["error"] = "bmask is only valid for bitmask enums: " + item.enum_name;
+        return result;
+    }
+
+    edm_t edm(item.name.c_str(), item.value,
+              item.has_comment ? item.comment.c_str() : nullptr);
+    const bmask64_t bmask = item.has_bmask
+        ? static_cast<bmask64_t>(item.bmask)
+        : DEFMASK64;
+    const tinfo_code_t code = enum_tif.add_edm(edm, bmask);
+    if (code != TERR_OK) {
+        result["error"] = "Enum member add failed: " +
+            describe_tinfo_error(code) + " (code " + std::to_string(code) + ")";
+        return result;
+    }
+    result["member_added"] = true;
+
+    tinfo_t verified_tif;
+    edm_t verified_member;
+    const ssize_t verified_index =
+        verified_tif.get_type_by_tid(enum_tid) && verified_tif.is_enum()
+            ? verified_tif.get_edm(&verified_member, item.name.c_str())
+            : -1;
+    if (verified_index < 0
+        || verified_member.name != item.name.c_str()
+        || verified_member.value != item.value
+        || (item.has_comment && verified_member.cmt != item.comment.c_str())) {
+        result["error"] = "Enum member persistence verification failed";
+        return result;
+    }
+
+    result["member_index"] = static_cast<int>(verified_index);
+    const tid_t member_tid = verified_tif.get_edm_tid(static_cast<size_t>(verified_index));
+    if (member_tid != BADADDR) {
+        result["member_tid"] = utils::hex_str(member_tid);
+    }
+    result["persisted"] = true;
+    result["verified"] = true;
+    result["ok"] = true;
+    return result;
+}
+
+static json tool_add_enum_member(const json& params) {
+    return enum_member_tool::execute(params, [](const enum_member_tool::ParsedItem& item, size_t) {
+        return add_enum_member_item(item);
+    });
+}
 
 // ═══════════════════════════════════════════════════════════════════
 // declare_type
@@ -608,6 +731,16 @@ void register_type_tools(McpProtocol& mcp) {
              .string_prop("filter", "Filter string for enum type names")
              .build()},
         ida_sync_tool(tool_search_enums)
+    );
+
+    mcp.register_tool(
+        {"add_enum_member",
+         "Add a member to an existing named enum without recreating the type. "
+         "Uses IDA's persistent type-system API. Distinct from declare_type, which "
+         "parses a full C declaration, and from rename.batch.enum_member, which only "
+         "renames an existing member.",
+         enum_member_tool::input_schema()},
+        ida_sync_tool(tool_add_enum_member)
     );
 
     mcp.register_tool(

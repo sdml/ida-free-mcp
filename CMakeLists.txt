@@ -84,6 +84,7 @@ if(BUILD_PLUGIN)
         src/tools/pseudocode_area_common.cpp
         src/tools/pseudocode_comment_common.cpp
         src/tools/rename_common.cpp
+        src/tools/enum_member_common.cpp
         src/tools/types.cpp
         src/tools/stack.cpp
         src/tools/decompiler.cpp
@@ -168,6 +169,7 @@ if(BUILD_TESTS)
         tests/test_pseudocode_lifecycle.cpp
         tests/test_pseudocode_area.cpp
         tests/test_pseudocode_comment.cpp
+        tests/test_enum_member.cpp
         tests/test_server.cpp
         tests/test_sync.cpp
         tests/test_utils.cpp
@@ -183,6 +185,7 @@ if(BUILD_TESTS)
         src/tools/pseudocode_identity.cpp
         src/tools/pseudocode_area_common.cpp
         src/tools/pseudocode_comment_common.cpp
+        src/tools/enum_member_common.cpp
         src/tools/call_targets.cpp
         src/utils.cpp
     )

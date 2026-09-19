@@ -106,7 +106,7 @@ All IDA SDK and widget operations are marshalled to IDA's main thread with heap-
 
 ## Tools & Resources
 
-**40 tools** organized into 7 groups. Pure validation and batch orchestration may run on an MCP worker; every operation that touches IDA state or widgets runs on IDA's main thread.
+**41 tools** organized into 7 groups. Pure validation and batch orchestration may run on an MCP worker; every operation that touches IDA state or widgets runs on IDA's main thread.
 
 | Group | Tools |
 |---|---|
@@ -114,7 +114,7 @@ All IDA SDK and widget operations are marshalled to IDA's main thread with heap-
 | **Analysis** | `disasm`, `xrefs_to`, `xrefs_to_field`, `callees`, `callgraph`, `basic_blocks`, `find`, `find_bytes`, `export_funcs` |
 | **Memory** | `get_bytes`, `get_string`, `get_int`, `get_global_value`, `patch`, `put_int` |
 | **Modify** | `set_comments`, `rename`, `patch_asm`, `define_func`, `define_code`, `undefine` |
-| **Types** | `declare_type`, `read_struct`, `search_structs`, `read_enum`, `search_enums`, `set_type` |
+| **Types** | `declare_type`, `read_struct`, `search_structs`, `read_enum`, `search_enums`, `add_enum_member`, `set_type` |
 | **Stack** | `stack_frame`, `declare_stack`, `delete_stack` |
 | **Pseudocode GUI** | `decompile`, `pseudocode_area`, `pseudocode_comment`, `debug_mode` |
 
@@ -161,6 +161,27 @@ Named enum members can be listed with `read_enum` / `search_enums` and renamed i
 Each result identifies the enum and member, reports the member index and value, and sets
 `persisted` and `verified` only after reloading the named enum and confirming the new member
 name, the old name is gone, and the value is unchanged.
+
+New members can be appended to an existing named enum with `add_enum_member`. This keeps the
+enum type and existing members; it does not recreate the type with `declare_type`:
+
+```json
+{
+  "items": [
+    {
+      "enum": "PathFlags",
+      "name": "PathSecret",
+      "value": "0x10",
+      "comment": "hidden path"
+    }
+  ]
+}
+```
+
+`value` accepts a decimal or `0x`-prefixed integer, or a JSON integer. `comment` is optional.
+`bmask` is optional and only valid for bitmask enums. Each result reports `member_added`,
+`member_index`, and `value`, and sets `persisted` and `verified` only after reloading the named
+enum and confirming the new member name and value.
 
 The unified `rename` tool can persistently rename a direct member of a named structure or union
 through IDA's ordinary type system. This operation does not require the Hex-Rays SDK:
