@@ -32,10 +32,12 @@ error.
    IDA View, the user pseudocode tab, and a non-listing widget such as Functions.
    After each call, confirm that the same widget is active again. If the widget
    was closed manually during the call, restoration may be skipped.
-6. Run a `pseudocode_area` expand/collapse request and a `rename` request with
-   at least one `batch.local` item. Confirm their returned pseudocode/result is
-   correct, persistence verification succeeds for the rename, the user-owned
-   tab is not closed or navigated, and the final tab count equals the baseline.
+6. Run a `pseudocode_area` expand/collapse request, a `rename` request with
+   at least one `batch.local` item, and a `pseudocode_comment` request that
+   writes then clears a line comment. Confirm their returned
+   pseudocode/result is correct, persistence verification succeeds for the
+   rename and comment, the user-owned tab is not closed or navigated, and the
+   final tab count equals the baseline.
 7. Issue four `decompile` calls in parallel (Stonekeep: `LoadLevel` `0x734b0`,
    `StartNewGame` `0x8b37a`, `SetupStartLevel` `0xd8f05`,
    `DoesAnyGameInfoFileExists` `0x43cfb`). Each call must succeed, or fail with

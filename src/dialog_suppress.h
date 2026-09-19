@@ -48,6 +48,26 @@ private:
     bool message_seen_ = false;
 };
 
+/// Scoped semantic response for Hex-Rays comment prompts (ask_str HIST_CMT
+/// and ask_text). Intercepting them keeps automation inside IDA's UI API.
+class CommentDialogInput {
+public:
+    explicit CommentDialogInput(std::string comment);
+    ~CommentDialogInput();
+    CommentDialogInput(const CommentDialogInput&) = delete;
+    CommentDialogInput& operator=(const CommentDialogInput&) = delete;
+
+    bool prompt_seen() const { return prompt_seen_; }
+    bool message_seen() const { return message_seen_; }
+
+private:
+    friend struct dialog_listener_t;
+
+    std::string comment_;
+    bool prompt_seen_ = false;
+    bool message_seen_ = false;
+};
+
 /// Install the UI notification hook. Call once at plugin startup.
 void install_dialog_hook();
 
@@ -74,6 +94,16 @@ public:
     ~RenameDialogInput() = default;
     RenameDialogInput(const RenameDialogInput&) = delete;
     RenameDialogInput& operator=(const RenameDialogInput&) = delete;
+    bool prompt_seen() const { return false; }
+    bool message_seen() const { return false; }
+};
+
+class CommentDialogInput {
+public:
+    explicit CommentDialogInput(std::string) {}
+    ~CommentDialogInput() = default;
+    CommentDialogInput(const CommentDialogInput&) = delete;
+    CommentDialogInput& operator=(const CommentDialogInput&) = delete;
     bool prompt_seen() const { return false; }
     bool message_seen() const { return false; }
 };

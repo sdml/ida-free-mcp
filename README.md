@@ -63,6 +63,13 @@ build.bat
 
 `build.sh` builds and runs the tests, builds the plugin, and installs it. Set `IDA_PLUGINS_DIR` to override the install directory (default: `~/ida-free-9.4/plugins`). On Windows, `build.bat` builds and runs the tests and builds the plugin. Use `build.bat --install` to install it, optionally passing a plugin directory after `--install`. Both scripts accept an `IDASDK` override (default: the `idasdk/src` submodule).
 
+Windows installation defaults to `%APPDATA%\Hex-Rays\IDA Pro\plugins`. Pass a directory after `--install` to override it (quote paths containing spaces):
+
+```bat
+build.bat --install
+build.bat --install "C:\path\to\IDA\plugins"
+```
+
 ### Manual build
 
 ```bash
@@ -79,7 +86,7 @@ The local Windows artifact is `build/windows-x64/plugin/Release/ida_mcp.dll`. Co
 
 ### Versioning
 
-`VERSION` is the semantic `MAJOR.MINOR.PATCH` number. Bump it only immediately before push or release. While a feature or fix is in progress, put lowercase letters in `VERSION_SUFFIX` (`a`, `b`, `aa`, …) so IDA's load message, the Plugins menu, MCP `initialize` `serverInfo.version`, and `~/.ida-mcp/instances/<pid>.json` show `1.0.4a` without changing the real version. Increment the suffix on each local plugin rebuild you need to distinguish; clear `VERSION_SUFFIX` when you bump `VERSION` for push. The release workflow requires an empty suffix, matches the tag to `VERSION`, and publishes versioned artifact filenames.
+`VERSION` is the semantic `MAJOR.MINOR.PATCH` number. Bump it only immediately before push or release. While a feature or fix is in progress, put lowercase letters in `VERSION_SUFFIX` (`a`, `b`, `aa`, …) so IDA's load message, the Plugins menu, MCP `initialize` `serverInfo.version`, and `~/.ida-mcp/instances/<pid>.json` show `1.0.5a` without changing the real version. Increment the suffix on each local plugin rebuild you need to distinguish; clear `VERSION_SUFFIX` when you bump `VERSION` for push. The release workflow requires an empty suffix, matches the tag to `VERSION`, and publishes versioned artifact filenames.
 
 Pre-built binaries are available on the [releases page](https://github.com/0xshlomil/ida-free-mcp/releases).
 
@@ -93,13 +100,13 @@ IDA Plugin (plugin.cpp)
        └─ McpHttpServer (server.h)    ← HTTP routes, CORS, SSE
 ```
 
-All IDA SDK and widget operations are marshalled to IDA's main thread with heap-owned `execute_sync(MFF_WRITE | MFF_NOWAIT)` requests. The MCP worker can therefore enforce a timeout even when IDA's UI thread is unavailable; queued requests are canceled, while callbacks that already started retain their captured state until they finish. Most tools wrap the entire handler. `decompile`, `pseudocode_area`, and pseudocode-local `rename` keep orchestration on the MCP worker and schedule individual UI stages on the main thread so each `process_ui_action` runs in a separate UI request.
+All IDA SDK and widget operations are marshalled to IDA's main thread with heap-owned `execute_sync(MFF_WRITE | MFF_NOWAIT)` requests. The MCP worker can therefore enforce a timeout even when IDA's UI thread is unavailable; queued requests are canceled, while callbacks that already started retain their captured state until they finish. Most tools wrap the entire handler. `decompile`, `pseudocode_area`, `pseudocode_comment`, and pseudocode-local `rename` keep orchestration on the MCP worker and schedule individual UI stages on the main thread so each `process_ui_action` runs in a separate UI request.
 
 **Transports:** Streamable HTTP (`POST /mcp`) and SSE (`GET /sse`).
 
 ## Tools & Resources
 
-**39 tools** organized into 7 groups. Pure validation and batch orchestration may run on an MCP worker; every operation that touches IDA state or widgets runs on IDA's main thread.
+**40 tools** organized into 7 groups. Pure validation and batch orchestration may run on an MCP worker; every operation that touches IDA state or widgets runs on IDA's main thread.
 
 | Group | Tools |
 |---|---|
@@ -109,7 +116,7 @@ All IDA SDK and widget operations are marshalled to IDA's main thread with heap-
 | **Modify** | `set_comments`, `rename`, `patch_asm`, `define_func`, `define_code`, `undefine` |
 | **Types** | `declare_type`, `read_struct`, `search_structs`, `read_enum`, `search_enums`, `set_type` |
 | **Stack** | `stack_frame`, `declare_stack`, `delete_stack` |
-| **Pseudocode GUI** | `decompile`, `pseudocode_area`, `debug_mode` |
+| **Pseudocode GUI** | `decompile`, `pseudocode_area`, `pseudocode_comment`, `debug_mode` |
 
 `decompile` uses the IDA Free pseudocode GUI and reads its custom viewer. It may read an exact matching user-opened pseudocode tab without activating or navigating it; otherwise it navigates to a stable disassembly view, then invokes `hx:GenPseudo` on a later UI turn (IDA accepts one `process_ui_action()` per request, and F5 is refused unless disassembly of the requested function is current and no MCP-owned teardown is pending). It keeps failure-dialog suppression active through a post-action idle barrier, reads the exact new MCP-owned viewer, and closes that temporary viewer after success or failure. If F5 on a tiny wrapper produces the callee listing, the result includes that listing and `displayed: "callee"`. If Hex-Rays shows the wrapper under a different prototype name and no banner, the result is `displayed: "wrapper"` with that prototype as `displayed_name` instead of an identity failure. Generation failures include a distinct `code` plus `widget_titles` and `listing_preview`. Cleanup waits for IDA's deferred widget teardown and restores the previously active widget in a later UI request when it still exists. Existing user-created pseudocode tabs are never repurposed or closed automatically. The tool does not initialize or call the programmatic Hex-Rays SDK interface. See [`docs/manual-pseudocode-viewer-regression.md`](docs/manual-pseudocode-viewer-regression.md) for the GUI tab-count regression procedure.
 
@@ -199,7 +206,7 @@ One batch uses a single GUI backend and processes local items sequentially. Ever
 
 Pseudocode widget closure is deferred inside IDA even after `close_widget()` returns. Before closing, the plugin explicitly activates an existing IDA disassembly widget, forces address navigation with `UIJMP_IDAVIEW`, and verifies in the following UI request that pseudocode is no longer current. It then waits for the matching `ui_widget_invisible` notification and for a queued idle-loop barrier before navigating or invoking `hx:GenPseudo` again. The shared pseudocode GUI gate remains held for this entire quiescence period. This prevents a global jump from being routed through Hex-Rays' stale current-view context while that context is being destroyed.
 
-This backend depends on the interactive pseudocode and Rename actions bundled with IDA Free 9.3. It intentionally does not expose SDK-only decompiler comments, local-variable tables, locators, type editing, or other programmatic decompiler facilities. GUI operations are sequential and a local batch is not atomic. A timeout can bound the MCP response and safely cancel queued work, but it cannot interrupt an IDA callback that has already started; if IDA itself is stuck inside that callback, the application may still require manual recovery.
+This backend depends on the interactive pseudocode, Rename, and comment actions bundled with IDA Free 9.3. It intentionally does not expose SDK-only decompiler user-comment tables, local-variable tables, locators, type editing, or other programmatic decompiler facilities. GUI operations are sequential and a local batch is not atomic. A timeout can bound the MCP response and safely cancel queued work, but it cannot interrupt an IDA callback that has already started; if IDA itself is stuck inside that callback, the application may still require manual recovery.
 
 ### Expanding and collapsing pseudocode
 
@@ -226,11 +233,43 @@ or the function's declarations section:
 }
 ```
 
-Operations are serialized with decompilation and local renaming, processed sequentially, and
+Operations are serialized with decompilation, local renaming, and pseudocode comments, processed sequentially, and
 verified by rereading the visible pseudocode after the action. Successful results contain the
 complete refreshed pseudocode plus before/after line counts. A line number always refers to the
-currently visible pseudocode returned by the most recent `decompile` or `pseudocode_area` call;
-folding an earlier item can therefore change line numbers for later requests.
+currently visible pseudocode returned by the most recent `decompile`, `pseudocode_area`, or
+`pseudocode_comment` call; folding an earlier item can therefore change line numbers for later requests.
+
+### Writing comments in decompiled code
+
+`pseudocode_comment` writes Hex-Rays comments through IDA Free's registered GUI actions. It does
+not use the Hex-Rays SDK. `kind` defaults to `line` (`hx:EditCmt`, an indented `//` comment on the
+current line or local variable). `kind: "block"` uses `hx:EditBlockCmt` and prints the comment
+before the line. An empty `comment` string clears the comment at that location. This is distinct
+from `set_comments`, which only writes ordinary disassembly/database comments.
+
+```json
+{
+  "items": [
+    {
+      "addr": "0xA3A80",
+      "line": 42,
+      "comment": "decrypts the packet header",
+      "kind": "line"
+    }
+  ]
+}
+```
+
+For each item, the plugin serializes access to IDA's UI, opens the function in an MCP-owned
+temporary viewer with `hx:GenPseudo`, moves the custom-viewer cursor to the requested one-based
+visible line, invokes the comment action, and answers the comment prompt through the UI
+notification hook. It immediately verifies the refreshed view, closes the per-item temporary, and
+defers a dedicated close/reopen persistence check until every item has finished. Successful items
+are then grouped by function and receive one shared persistence close/reopen. Results report
+`ok: true` only when the requested comment remains visible after that check (or is gone, for a
+clear) and include `backend: "ida_free_gui"`, `submitted`, `visible`, `verified`, `persisted`,
+the normalized function address, and the refreshed pseudocode. Some pseudocode lines cannot host a
+comment in Hex-Rays' coordinate system; those fail per item without aborting the rest of the batch.
 
 **11 MCP resources** for read access to IDA state: `ida://idb/metadata`, `ida://idb/segments`, `ida://idb/entrypoints`, `ida://cursor`, `ida://selection`, `ida://types`, `ida://structs`, `ida://struct/{name}`, `ida://import/{name}`, `ida://export/{name}`, `ida://xrefs/from/{addr}`.
 

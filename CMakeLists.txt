@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.16)
 # VERSION is the semantic plugin version (MAJOR.MINOR.PATCH). Bump it only
 # immediately before push/release. VERSION_SUFFIX holds optional lowercase
 # letters shown in IDA/MCP identity strings so a local rebuild can be verified
-# without changing the real version (`1.0.4a`). Clear the suffix before push.
+# without changing the real version (`1.0.5a`). Clear the suffix before push.
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" IDA_MCP_VERSION LIMIT_COUNT 1)
 string(STRIP "${IDA_MCP_VERSION}" IDA_MCP_VERSION)
 if(NOT IDA_MCP_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
@@ -82,6 +82,7 @@ if(BUILD_PLUGIN)
         src/tools/pseudocode_lifecycle.cpp
         src/tools/pseudocode_identity.cpp
         src/tools/pseudocode_area_common.cpp
+        src/tools/pseudocode_comment_common.cpp
         src/tools/rename_common.cpp
         src/tools/types.cpp
         src/tools/stack.cpp
@@ -166,6 +167,7 @@ if(BUILD_TESTS)
         tests/test_pseudocode_identity.cpp
         tests/test_pseudocode_lifecycle.cpp
         tests/test_pseudocode_area.cpp
+        tests/test_pseudocode_comment.cpp
         tests/test_server.cpp
         tests/test_sync.cpp
         tests/test_utils.cpp
@@ -180,6 +182,7 @@ if(BUILD_TESTS)
         src/tools/pseudocode_lifecycle.cpp
         src/tools/pseudocode_identity.cpp
         src/tools/pseudocode_area_common.cpp
+        src/tools/pseudocode_comment_common.cpp
         src/tools/call_targets.cpp
         src/utils.cpp
     )

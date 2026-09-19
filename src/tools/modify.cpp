@@ -32,7 +32,7 @@ using namespace mcp;
 #ifndef IDA_MCP_TESTING
 
 // ═══════════════════════════════════════════════════════════════════
-// set_comments (disassembly comments only; decompiler deferred)
+// set_comments (disassembly comments only; use pseudocode_comment for decompiler)
 // ═══════════════════════════════════════════════════════════════════
 
 static json tool_set_comments(const json& params) {
@@ -1271,7 +1271,8 @@ void register_modify_tools(McpProtocol& mcp) {
 #ifndef IDA_MCP_TESTING
     mcp.register_tool(
         {"set_comments",
-         "Set ordinary IDA database/disassembly comments at addresses",
+         "Set ordinary IDA database/disassembly comments at addresses. "
+         "For comments in decompiled pseudocode, use pseudocode_comment.",
          SchemaBuilder()
              .prop("items", {
                  {"anyOf", json::array({

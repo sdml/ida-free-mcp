@@ -10,6 +10,7 @@
 #include <kernwin.hpp>
 #include <atomic>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace idasync {
@@ -18,6 +19,7 @@ namespace idasync {
 // When > 0, the UI hook auto-dismisses dialogs.
 static std::atomic<int> g_suppress_count{0};
 static RenameDialogInput* g_rename_input = nullptr;
+static CommentDialogInput* g_comment_input = nullptr;
 
 struct dialog_listener_t : public event_listener_t {
     ssize_t idaapi on_event(ssize_t code, va_list arguments) override {
@@ -36,6 +38,33 @@ struct dialog_listener_t : public event_listener_t {
                 // dismiss it; the refreshed pseudocode decides which occurred.
                 g_rename_input->message_seen_ = true;
                 msg("[MCP] Auto-dismissed local-rename message box\n");
+                return 1;
+            }
+        }
+
+        if (g_comment_input != nullptr) {
+            if (code == ui_ask_str) {
+                qstring* value = va_arg(arguments, qstring*);
+                if (value != nullptr) {
+                    *value = g_comment_input->comment_.c_str();
+                    g_comment_input->prompt_seen_ = true;
+                    return 1;
+                }
+            } else if (code == ui_ask_text) {
+                qstring* answer = va_arg(arguments, qstring*);
+                const size_t max_size = va_arg(arguments, size_t);
+                if (answer != nullptr) {
+                    std::string text = g_comment_input->comment_;
+                    if (max_size > 0 && text.size() + 1 > max_size) {
+                        text.resize(max_size - 1);
+                    }
+                    *answer = text.c_str();
+                    g_comment_input->prompt_seen_ = true;
+                    return 1;
+                }
+            } else if (code == ui_mbox) {
+                g_comment_input->message_seen_ = true;
+                msg("[MCP] Auto-dismissed pseudocode-comment message box\n");
                 return 1;
             }
         }
@@ -82,6 +111,18 @@ RenameDialogInput::RenameDialogInput(std::string requested_name)
 
 RenameDialogInput::~RenameDialogInput() {
     if (g_rename_input == this) g_rename_input = nullptr;
+}
+
+CommentDialogInput::CommentDialogInput(std::string comment)
+    : comment_(std::move(comment)) {
+    if (g_comment_input != nullptr) {
+        throw std::logic_error("A pseudocode comment prompt is already active");
+    }
+    g_comment_input = this;
+}
+
+CommentDialogInput::~CommentDialogInput() {
+    if (g_comment_input == this) g_comment_input = nullptr;
 }
 
 void install_dialog_hook() {
