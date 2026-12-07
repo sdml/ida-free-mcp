@@ -55,7 +55,7 @@ public:
     bool backend_identifier_valid = true;
     bool open_fails = false;
     bool refresh_fails = false;
-    bool reopen_fails = false;
+    bool regenerate_fails = false;
     bool apply_visible_change = true;
     bool persist_change = true;
     RenameSubmitStatus submit_status = RenameSubmitStatus::submitted;
@@ -122,11 +122,11 @@ public:
         return true;
     }
 
-    bool reopen_pseudocode(ea_t function_address, PseudocodeDocument& document,
+    bool regenerate_pseudocode(ea_t function_address, PseudocodeDocument& document,
                            std::string& error) override {
-        transitions.push_back("reopen_pseudocode");
-        if (reopen_fails) {
-            error = "Could not reopen pseudocode: test failure";
+        transitions.push_back("regenerate_pseudocode");
+        if (regenerate_fails) {
+            error = "Could not regenerate pseudocode: test failure";
             return false;
         }
         document = functions.at(function_address);
@@ -262,7 +262,7 @@ TEST_CASE("schema exposes all seven operations and describes their backends") {
           != std::string::npos);
 }
 
-TEST_CASE("register local follows submit refresh reopen verification states") {
+TEST_CASE("register local follows submit refresh regenerate verification states") {
     auto backend = backend_with(pseudocode({
         "int function()",
         "{",
@@ -283,11 +283,11 @@ TEST_CASE("register local follows submit refresh reopen verification states") {
     CHECK(result["declaration_line"] == 3);
     CHECK(backend.transitions == std::vector<std::string>({
         "find_function", "validate_identifier", "open_pseudocode",
-        "submit_rename", "wait_for_refresh", "reopen_pseudocode",
+        "submit_rename", "wait_for_refresh", "regenerate_pseudocode",
     }));
 }
 
-TEST_CASE("deferred persistence closes and reopens once after item verification") {
+TEST_CASE("deferred persistence regenerates once after item verification") {
     auto backend = backend_with(pseudocode({
         "int first;",
         "int second;",
@@ -306,7 +306,7 @@ TEST_CASE("deferred persistence closes and reopens once after item verification"
     CHECK(results[0]["_persistence_pending"] == true);
     CHECK(std::count(
         backend.transitions.begin(), backend.transitions.end(),
-        "reopen_pseudocode") == 0);
+        "regenerate_pseudocode") == 0);
 
     rename_tool::finalize_local_persistence(results, backend);
 
@@ -316,7 +316,7 @@ TEST_CASE("deferred persistence closes and reopens once after item verification"
     CHECK_FALSE(results[1].contains("_persistence_pending"));
     CHECK(std::count(
         backend.transitions.begin(), backend.transitions.end(),
-        "reopen_pseudocode") == 1);
+        "regenerate_pseudocode") == 1);
 }
 
 TEST_CASE("deferred persistence failure is reported for every function item") {
@@ -339,10 +339,10 @@ TEST_CASE("deferred persistence failure is reported for every function item") {
               "Persistence verification failed") != std::string::npos);
     CHECK(std::count(
         backend.transitions.begin(), backend.transitions.end(),
-        "reopen_pseudocode") == 1);
+        "regenerate_pseudocode") == 1);
 }
 
-TEST_CASE("deferred persistence reopens each affected function exactly once") {
+TEST_CASE("deferred persistence regenerates each affected function exactly once") {
     FakeGuiBackend backend;
     backend.functions[0xA3A80] = pseudocode({"int first;", "int second;"});
     backend.functions[0x401000] = pseudocode({"int third;"});
@@ -365,7 +365,7 @@ TEST_CASE("deferred persistence reopens each affected function exactly once") {
     CHECK(results[2]["persisted"] == true);
     CHECK(std::count(
         backend.transitions.begin(), backend.transitions.end(),
-        "reopen_pseudocode") == 2);
+        "regenerate_pseudocode") == 2);
 }
 
 TEST_CASE("ordinary stack local and generated split alias use pseudocode not frame state") {
@@ -643,7 +643,7 @@ TEST_CASE("valid ambiguous and valid local items produce mixed ordered results")
         backend.functions.at(0xA3A80), "selectedAnimationCase"));
     CHECK(std::count(
         backend.transitions.begin(), backend.transitions.end(),
-        "reopen_pseudocode") == 1);
+        "regenerate_pseudocode") == 1);
 }
 
 TEST_CASE("per-item cleanup runs after exceptions and later items continue") {

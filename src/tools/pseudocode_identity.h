@@ -40,10 +40,10 @@ inline constexpr const char* kCodeActionRejected =
     "hx_genpseudo_rejected";
 inline constexpr const char* kCodeIdentityMismatch =
     "identity_mismatch";
-inline constexpr const char* kCodeTeardownPending =
-    "teardown_pending";
 inline constexpr const char* kCodeNotDisassembly =
     "current_widget_not_disassembly";
+inline constexpr const char* kCodeNotTargetPseudocode =
+    "current_widget_not_target_pseudocode";
 
 enum class ListingKind {
     none,

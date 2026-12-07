@@ -3,16 +3,25 @@
 #ifndef IDA_MCP_TESTING
 
 #include "rename_common.h"
+#include "pseudocode_identity.h"
 #include "pseudocode_lifecycle.h"
 
 #include <kernwin.hpp>
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
+/// IDA Free pseudocode through GUI actions and ordinary custom-viewer APIs.
+///
+/// Pseudocode viewers are never closed. Like disassembly views, any open
+/// pseudocode viewer (the user's or the MCP's) may be navigated to another
+/// function. An existing viewer is moved by jumping inside it; a new viewer is
+/// generated with hx:GenPseudo on a disassembly view only when no pseudocode
+/// viewer is open, and it is then kept and reused by later calls.
 namespace pseudocode_gui {
 
 struct GenerationState;
@@ -22,24 +31,33 @@ using GenerationHandle = std::shared_ptr<GenerationState>;
 /// pseudocode widgets.
 std::timed_mutex& operation_mutex();
 
+/// How a pending generation produces the requested listing.
+enum class GenerationKind {
+    none,
+    /// hx:GenPseudo on a disassembly view; no pseudocode viewer was open.
+    create_from_disassembly,
+    /// Jump inside an existing pseudocode viewer to the requested function.
+    navigate,
+    /// hx:GenPseudo inside a viewer that already shows the requested function.
+    regenerate,
+};
+
 struct Snapshot {
     TWidget* widget = nullptr;
     std::string widget_name;
     rename_tool::PseudocodeDocument document;
     std::vector<place_t*> line_places;
 
-    // Per-operation viewer lease. A user-owned viewer may be read but must
-    // never be closed. An MCP temporary is always closed by the caller's
-    // finally-style cleanup path.
     bool lifecycle_started = false;
-    pseudocode_lifecycle::Ownership ownership =
-        pseudocode_lifecycle::Ownership::user_owned;
     ea_t function_address = BADADDR;
     TWidget* previous_widget = nullptr;
     std::string previous_widget_name;
     struct GenerationStatus {
         GenerationHandle handle;
-        std::vector<pseudocode_lifecycle::ViewerToken> pre_generation_viewers;
+        GenerationKind kind = GenerationKind::none;
+        /// Function the navigated viewer showed before the jump.
+        pseudocode_identity::FunctionHeader prior_header;
+        std::chrono::steady_clock::time_point submitted_at{};
         bool action_accepted = false;
         bool pending = false;
         bool needs_generation = false;
@@ -68,65 +86,60 @@ struct Snapshot {
 };
 
 enum class OpenMode {
-    /// Read a matching pre-existing viewer without navigating or changing it.
-    /// Generate an MCP-owned temporary viewer when no exact match exists.
+    /// Read a viewer that already shows the function without activating it;
+    /// otherwise navigate a viewer (or create one) to it.
     reuse_existing,
-    /// Always operate on an MCP-owned temporary viewer. Interactive tools use
-    /// this mode so user-owned pseudocode state is never modified.
-    temporary,
-    /// Generate a fresh view after a lifecycle-verified close. Persistence
-    /// verification uses this mode so it cannot succeed from a stale view.
-    force_generate,
+    /// Like reuse_existing, but leave the chosen viewer active so a cursor
+    /// action can follow. Interactive tools use this mode.
+    interactive,
+    /// Re-decompile the function inside its viewer (hx:GenPseudo there), or
+    /// navigate a viewer to it. Persistence verification uses this mode.
+    regenerate,
 };
 
 enum class FinishPolicy {
-    /// Interactive tools and persistence checks require an MCP-owned viewer
-    /// of the requested function.
+    /// Interactive tools and persistence checks require the requested
+    /// function or its unique-callee wrapper listing.
     exact_function,
-    /// Read-only decompile may return a callee listing produced by F5 on a
-    /// tiny wrapper, and may read a matching user-owned viewer without
-    /// closing it.
+    /// Read-only decompile may also return a callee listing produced for a
+    /// tiny wrapper.
     allow_callee,
 };
 
-/// First UI turn of generation: reuse a matching viewer or navigate to a
-/// stable disassembly view. Never invokes hx:GenPseudo. IDA processes at most
-/// one process_ui_action() per UI request, and a restored pseudocode tab can
-/// still be current until the next turn.
+/// First UI turn: capture the active widget, then either read a viewer that
+/// already shows the function, activate the viewer to navigate, or (with no
+/// pseudocode viewer open) activate a disassembly view at the function.
+/// Never invokes an action: IDA processes at most one process_ui_action()
+/// per UI request, and activation settles only on the next UI turn.
 bool open(ea_t function_address,
           Snapshot& snapshot,
           std::string& error,
           OpenMode mode = OpenMode::reuse_existing);
 
-/// Second UI turn of generation: require the current widget to be disassembly
-/// of the requested function, then invoke hx:GenPseudo. Refuses to start F5
-/// while MCP-owned pseudocode teardown is still pending. No-op when open()
-/// already borrowed or reused a listing.
+/// Second UI turn: verify the activation from open() took effect, then jump
+/// inside the pseudocode viewer, run hx:GenPseudo in it, or run hx:GenPseudo
+/// on the disassembly view. No-op when open() already read a listing.
 bool submit_generation(Snapshot& snapshot, std::string& error);
 
 /// Wait on the MCP worker for the idle-loop turn queued immediately after
-/// hx:GenPseudo. This lets modal/error UI work settle before another action or
-/// cleanup request is submitted. This function does not call IDA APIs.
+/// the generation action. This function does not call IDA APIs.
 bool wait_for_generation(Snapshot& snapshot,
                          double timeout_seconds,
                          std::string& error);
 
-/// In a UI request after wait_for_generation(), identify and read the viewer
-/// created by hx:GenPseudo. This separation is required because IDA
-/// materializes pseudocode viewers after the action callback returns.
-/// FinishPolicy::allow_callee returns a wrapper's callee listing instead of a
-/// generic identity failure.
+/// In a UI request after wait_for_generation(), read the viewer and check it
+/// shows the request. With `retry_identity`, a listing that is not ready yet
+/// returns false with an empty error so the worker can poll again.
 bool finish_open(ea_t function_address,
                  Snapshot& snapshot,
                  std::string& error,
                  FinishPolicy policy = FinishPolicy::exact_function,
                  bool retry_identity = false);
 
-/// MCP-worker orchestration: open (navigate), submit_generation (F5) in a
-/// later UI turn, wait for the idle barrier, then finish_open. If the widget
-/// is still not disassembly after open(), one extra activate+submit pair is
-/// attempted. After the barrier, the worker can retry until output arrives.
-/// `run_on_main` must execute the callback on IDA's main thread.
+/// MCP-worker orchestration of open, submit_generation, the idle barrier and
+/// polling finish_open until the cloud decompiler's output arrives. If the
+/// activation from open() has not settled, one more activate+submit pair is
+/// attempted. `run_on_main` must execute the callback on IDA's main thread.
 using UiCallback = std::function<bool(std::string& error)>;
 using UiRunner = std::function<bool(const UiCallback& callback, std::string& error)>;
 
@@ -137,7 +150,7 @@ bool open_generated(ea_t function_address,
                     FinishPolicy policy,
                     const UiRunner& run_on_main);
 
-/// Refresh and read the current pseudocode widget.
+/// Refresh and read the snapshot's pseudocode widget.
 bool refresh(Snapshot& snapshot, std::string& error);
 
 /// Put the pseudocode cursor on an exact whole-identifier token.
@@ -152,44 +165,13 @@ bool move_cursor(const Snapshot& snapshot,
                  std::string& error);
 
 /// Explicitly activate an existing (or fallback) disassembly widget, then
-/// force address navigation through UIJMP_IDAVIEW. Never let global jumpto()
-/// select a current or closing pseudocode view.
+/// force address navigation through UIJMP_IDAVIEW.
 bool activate_stable_idaview(ea_t address, std::string& error);
 
-struct WidgetCloseState;
-using WidgetCloseHandle = std::shared_ptr<WidgetCloseState>;
-
-/// First cleanup stage. User-owned viewers are released and the previous
-/// widget is restored immediately. MCP-owned viewers are made inactive in a
-/// stable disassembly view and report needs_close=true; close_temporary()
-/// must then run in a later UI request.
-bool prepare_cleanup(Snapshot& snapshot,
-                     bool& needs_close,
-                     std::string& error);
-
-/// Close an MCP-owned viewer and begin tracked deferred teardown. After the
-/// idle barrier, restore_after_close() restores the pre-operation widget.
-bool close_temporary(Snapshot& snapshot,
-                     WidgetCloseHandle& handle,
-                     std::string& error);
-
-/// Close an inactive pseudocode view and begin tracked teardown. A stable
-/// non-pseudocode view must already be current.
-bool close_for_reopen(Snapshot& snapshot,
-                      WidgetCloseHandle& handle,
-                      std::string& error);
-
-/// Wait on the MCP worker until IDA reports ui_widget_invisible and a
-/// subsequent idle-loop barrier has run. This function does not call IDA APIs.
-bool wait_for_close(const WidgetCloseHandle& handle,
-                    double timeout_seconds,
-                    std::string& error);
-
-/// Restore the pre-operation widget in a separate UI request after
-/// wait_for_close() has observed the idle-loop barrier. Never activate a
-/// widget from inside the close barrier itself.
-bool restore_after_close(const WidgetCloseHandle& handle,
-                         std::string& error);
+/// End an operation in a UI request after wait_for_generation(): free the
+/// retained cursor places and reactivate the widget that was active before
+/// the operation began. Never closes a viewer.
+void release(Snapshot& snapshot);
 
 } // namespace pseudocode_gui
 

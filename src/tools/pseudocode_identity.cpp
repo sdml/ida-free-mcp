@@ -316,11 +316,11 @@ std::string format_generation_error(
     if (std::string(code_text) == kCodeActionRejected) {
         message += ": hx:GenPseudo action unavailable or rejected";
     } else if (std::string(code_text) == kCodeIdentityMismatch) {
-        message += ": no exact requested-function viewer appeared";
-    } else if (std::string(code_text) == kCodeTeardownPending) {
-        message += ": refusing hx:GenPseudo while pseudocode teardown is pending";
+        message += ": no pseudocode viewer displayed the requested function";
     } else if (std::string(code_text) == kCodeNotDisassembly) {
         message += ": current widget is not a disassembly view of the requested function";
+    } else if (std::string(code_text) == kCodeNotTargetPseudocode) {
+        message += ": the pseudocode viewer chosen for navigation is not IDA's current widget";
     }
 
     message += "; requested ";

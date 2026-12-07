@@ -340,14 +340,15 @@ TEST_CASE("generation errors include distinct codes, titles, and listing lines")
     CHECK(rejected.find("hx:GenPseudo") != std::string::npos);
     CHECK(rejected.find(pseudocode_identity::kCodeIdentityMismatch) == std::string::npos);
 
-    const std::string teardown = pseudocode_identity::format_generation_error(
-        pseudocode_identity::kCodeTeardownPending,
+    const std::string not_target = pseudocode_identity::format_generation_error(
+        pseudocode_identity::kCodeNotTargetPseudocode,
         {"StartNewGame", 0x8b37a},
         "IDA View-A",
-        {},
+        {"Pseudocode-A"},
         {});
-    CHECK(teardown.find(pseudocode_identity::kCodeTeardownPending) != std::string::npos);
-    CHECK(teardown.find(rejected) == std::string::npos);
+    CHECK(not_target.find(pseudocode_identity::kCodeNotTargetPseudocode) != std::string::npos);
+    CHECK(not_target.find("StartNewGame") != std::string::npos);
+    CHECK(not_target.find(pseudocode_identity::kCodeNotDisassembly) == std::string::npos);
 }
 
 } // TEST_SUITE

@@ -569,13 +569,13 @@ json rename_local_variable(const json& item,
         }
         backend.report_stage(
             "persistence verification request", "unchanged identifier");
-        PseudocodeDocument reopened;
-        if (!backend.reopen_pseudocode(function_address, reopened, error)) {
+        PseudocodeDocument regenerated;
+        if (!backend.regenerate_pseudocode(function_address, regenerated, error)) {
             result["error"] = "Persistence verification failed: " +
-                (error.empty() ? std::string("could not reopen pseudocode") : error);
+                (error.empty() ? std::string("could not regenerate pseudocode") : error);
             return result;
         }
-        const std::string detail = verification_detail(reopened, old_name, new_name);
+        const std::string detail = verification_detail(regenerated, old_name, new_name);
         if (!detail.empty()) {
             result["error"] = "Persistence verification failed: " + detail;
             return result;
@@ -623,13 +623,13 @@ json rename_local_variable(const json& item,
     }
 
     backend.report_stage("persistence verification request", new_name);
-    PseudocodeDocument reopened;
-    if (!backend.reopen_pseudocode(function_address, reopened, error)) {
+    PseudocodeDocument regenerated;
+    if (!backend.regenerate_pseudocode(function_address, regenerated, error)) {
         result["error"] = "Persistence verification failed: " +
-            (error.empty() ? std::string("could not reopen pseudocode") : error);
+            (error.empty() ? std::string("could not regenerate pseudocode") : error);
         return result;
     }
-    detail = verification_detail(reopened, old_name, new_name);
+    detail = verification_detail(regenerated, old_name, new_name);
     if (!detail.empty()) {
         result["error"] = "Persistence verification failed: " + detail;
         return result;
@@ -686,27 +686,27 @@ void finalize_local_persistence(json& local_results,
             utils::hex_str(group.address) + " items="
                 + std::to_string(group.result_indices.size()));
 
-        PseudocodeDocument reopened;
+        PseudocodeDocument regenerated;
         std::string error;
-        bool reopened_ok = false;
+        bool regenerated_ok = false;
         try {
-            reopened_ok =
-                backend.reopen_pseudocode(group.address, reopened, error);
+            regenerated_ok =
+                backend.regenerate_pseudocode(group.address, regenerated, error);
         } catch (const std::exception& exception) {
             error = exception.what();
         } catch (...) {
-            error = "unknown exception while reopening pseudocode";
+            error = "unknown exception while regenerating pseudocode";
         }
 
         for (size_t index : group.result_indices) {
             json& result = local_results[index];
             result.erase("_persistence_pending");
-            if (!reopened_ok) {
+            if (!regenerated_ok) {
                 result["ok"] = false;
                 result["persisted"] = false;
                 result["error"] = "Persistence verification failed: "
                     + (error.empty()
-                        ? std::string("could not reopen pseudocode")
+                        ? std::string("could not regenerate pseudocode")
                         : error);
                 continue;
             }
@@ -714,7 +714,7 @@ void finalize_local_persistence(json& local_results,
             const std::string old_name = result.value("old", "");
             const std::string new_name = result.value("name", "");
             const std::string detail =
-                verification_detail(reopened, old_name, new_name);
+                verification_detail(regenerated, old_name, new_name);
             if (!detail.empty()) {
                 result["ok"] = false;
                 result["persisted"] = false;

@@ -489,52 +489,10 @@ public:
                 snapshot_, 15.0, generation_error)) {
             throw std::runtime_error(generation_error);
         }
-        const json prepared = dispatch([](
-                const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
-            bool needs_close = false;
-            std::string cleanup_error;
-            const bool ok = pseudocode_gui::prepare_cleanup(
-                self->snapshot_, needs_close, cleanup_error);
-            return json{
-                {"ok", ok},
-                {"needs_close", needs_close},
-                {"error", cleanup_error},
-            };
+        dispatch([](const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
+            pseudocode_gui::release(self->snapshot_);
+            return json{{"ok", true}};
         });
-        if (!prepared.value("ok", false)) {
-            throw std::runtime_error(prepared.value(
-                "error", std::string("Could not prepare pseudocode cleanup")));
-        }
-        if (prepared.value("needs_close", false)) {
-            const json submitted = dispatch([](
-                    const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
-                std::string cleanup_error;
-                const bool ok = pseudocode_gui::close_temporary(
-                    self->snapshot_, self->close_handle_, cleanup_error);
-                return json{{"ok", ok}, {"error", cleanup_error}};
-            });
-            if (!submitted.value("ok", false)) {
-                throw std::runtime_error(submitted.value(
-                    "error", std::string("Could not close temporary pseudocode")));
-            }
-            std::string wait_error;
-            if (!pseudocode_gui::wait_for_close(
-                    close_handle_, 15.0, wait_error)) {
-                throw std::runtime_error(wait_error);
-            }
-            const json restored = dispatch([](
-                    const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
-                std::string restore_error;
-                const bool ok = pseudocode_gui::restore_after_close(
-                    self->close_handle_, restore_error);
-                return json{{"ok", ok}, {"error", restore_error}};
-            });
-            if (!restored.value("ok", false)) {
-                throw std::runtime_error(restored.value(
-                    "error", std::string("Could not restore the previous IDA widget")));
-            }
-            close_handle_.reset();
-        }
         trace("item session destruction complete");
     }
 
@@ -609,7 +567,7 @@ public:
         trace("pseudocode open request");
         if (!open_generated_viewer(
                 function_address,
-                pseudocode_gui::OpenMode::temporary,
+                pseudocode_gui::OpenMode::interactive,
                 error)) {
             if (error.empty()) error = "Pseudocode generation failed";
             trace("pseudocode open failed", error);
@@ -638,13 +596,13 @@ public:
 
         // IDA processes at most one process_ui_action() per UI request. Keep
         // pseudocode reactivation and the retry in separate main-thread
-        // requests so hx:GenPseudo can never consume hx:Rename's request.
+        // requests so a generation action can never consume hx:Rename's request.
         trace("rename action retry reactivation request", result.error);
         const ea_t function_address = function_address_;
         std::string reactivation_error;
         if (!open_generated_viewer(
                 function_address,
-                pseudocode_gui::OpenMode::temporary,
+                pseudocode_gui::OpenMode::interactive,
                 reactivation_error)) {
             result.error += "; pseudocode reactivation failed: " +
                 (reactivation_error.empty()
@@ -701,88 +659,30 @@ public:
         return false;
     }
 
-    bool reopen_pseudocode(ea_t function_address,
+    bool regenerate_pseudocode(ea_t function_address,
                            rename_tool::PseudocodeDocument& document,
                            std::string& error) override {
-        // Reacquire the requested function because per-item cleanup releases
-        // retained cursor places, and one backend can serve several functions.
-        trace("batch verification pseudocode open request",
+        // Re-decompile in place: hx:GenPseudo inside the viewer that shows the
+        // function, or a jump that decompiles it into an open viewer. Per-item
+        // cleanup released the retained listing, and one backend can serve
+        // several functions.
+        trace("batch verification regeneration request",
               utils::hex_str(function_address));
         std::string generation_error;
         if (!open_generated_viewer(
                 function_address,
-                pseudocode_gui::OpenMode::temporary,
+                pseudocode_gui::OpenMode::regenerate,
                 generation_error)) {
-            error = "Could not prepare pseudocode for persistence verification: "
-                + (generation_error.empty()
-                    ? std::string("unknown error")
-                    : generation_error);
-            trace("batch verification preparation failed", error);
-            return false;
-        }
-        function_address_ = function_address;
-
-        // Make a stable IDA disassembly view current before close_widget().
-        // The later global jump is also forced through UIJMP_IDAVIEW, so
-        // Hex-Rays never receives navigation through a closing current view.
-        trace("stable IDA view activation request");
-        const json stabilized = dispatch([function_address](
-                const std::shared_ptr<IdaFreePseudocodeLocalBackend>&) {
-            std::string stable_error;
-            const bool stable = pseudocode_gui::activate_stable_idaview(
-                function_address, stable_error);
-            return json{{"ok", stable}, {"error", stable_error}};
-        });
-        if (!stabilized.value("ok", false)) {
-            error = stabilized.value(
-                "error", std::string("Could not activate a stable IDA view"));
-            trace("stable IDA view activation failed", error);
-            return false;
-        }
-        trace("stable IDA view activation complete");
-
-        // close_widget() performs deferred teardown. A second execute_sync()
-        // callback is not a lifecycle barrier: wait for ui_widget_invisible
-        // and for an idle-loop ui_request_t scheduled after that event.
-        trace("pseudocode close request");
-        const json close_started = dispatch([](
-                const std::shared_ptr<IdaFreePseudocodeLocalBackend>& self) {
-            std::string close_error;
-            const bool closing = pseudocode_gui::close_for_reopen(
-                self->snapshot_, self->close_handle_, close_error);
-            return json{{"ok", closing}, {"error", close_error}};
-        });
-        if (!close_started.value("ok", false)) {
-            error = close_started.value(
-                "error", std::string("Could not close pseudocode safely"));
-            trace("pseudocode close failed", error);
-            return false;
-        }
-        trace("pseudocode close submitted");
-
-        trace("pseudocode teardown wait request");
-        if (!pseudocode_gui::wait_for_close(close_handle_, 15.0, error)) {
-            trace("pseudocode teardown wait failed", error);
-            return false;
-        }
-        close_handle_.reset();
-        trace("pseudocode teardown quiescent");
-
-        trace("pseudocode reopen request");
-        generation_error.clear();
-        if (!open_generated_viewer(
-                function_address,
-                pseudocode_gui::OpenMode::force_generate,
-                generation_error)) {
-            error = "Could not reopen pseudocode: " +
+            error = "Could not regenerate pseudocode: " +
                 (generation_error.empty()
                     ? std::string("unknown error")
                     : generation_error);
-            trace("pseudocode reopen failed", error);
+            trace("batch verification regeneration failed", error);
             return false;
         }
+        function_address_ = function_address;
         document = snapshot_.document;
-        trace("pseudocode reopen complete",
+        trace("batch verification regeneration complete",
               std::to_string(document.lines.size()) + " lines");
         return true;
     }
@@ -937,7 +837,6 @@ private:
     std::string input_addr_;
     std::string old_name_;
     std::string new_name_;
-    pseudocode_gui::WidgetCloseHandle close_handle_;
     pseudocode_gui::Snapshot snapshot_;
 };
 
@@ -1035,7 +934,7 @@ static json tool_rename(const json& params) {
         for (const json& item_result : result["local"]) {
             local_backend->trace_result(item_result);
         }
-        // Persistence verification leaves the reopened snapshot populated.
+        // Persistence verification leaves the regenerated snapshot populated.
         // Release its place_t clones explicitly on IDA's UI thread.
         try {
             local_backend->finish_item();
@@ -1298,8 +1197,8 @@ void register_modify_tools(McpProtocol& mcp) {
          "pseudocode local variables. batch.enum, batch.enum_member, and batch.struct use "
          "IDA's persistent type-system API. "
          "batch.local drives IDA Free's interactive "
-         "pseudocode Rename action and verifies results after one lifecycle-safe close/reopen "
-         "per affected function. "
+         "pseudocode Rename action and verifies results after re-decompiling each affected "
+         "function in place. "
          "batch.stack changes only the IDA stack-frame member; it never substitutes for a local rename.",
          rename_tool::input_schema()},
         // Local GUI renaming deliberately spans multiple main-thread UI

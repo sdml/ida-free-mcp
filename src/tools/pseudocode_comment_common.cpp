@@ -257,7 +257,7 @@ std::string persistence_error(
         return {};
     }
     if (!comment_visible(document, body)) {
-        return "comment text is missing after reopening pseudocode";
+        return "comment text is missing after regenerating pseudocode";
     }
     return {};
 }
@@ -433,26 +433,26 @@ json apply(const json& item, Backend& backend, bool defer_persistence) {
         backend.report_stage(
             "persistence verification request",
             clearing ? std::string("<cleared>") : body);
-        rename_tool::PseudocodeDocument reopened;
-        if (!backend.reopen_pseudocode(function_address, reopened, error)) {
+        rename_tool::PseudocodeDocument regenerated;
+        if (!backend.regenerate_pseudocode(function_address, regenerated, error)) {
             result["error"] = "Persistence verification failed: " +
                 (error.empty()
-                    ? std::string("could not reopen pseudocode")
+                    ? std::string("could not regenerate pseudocode")
                     : error);
             return result;
         }
         const std::string detail = persistence_error(
-            reopened, kind, line, persist_body, clearing);
+            regenerated, kind, line, persist_body, clearing);
         if (!detail.empty()) {
             result["error"] = "Persistence verification failed: " + detail;
-            result["pseudocode"] = document_text(reopened);
-            result["after_lines"] = reopened.lines.size();
+            result["pseudocode"] = document_text(regenerated);
+            result["after_lines"] = regenerated.lines.size();
             return result;
         }
         result["persisted"] = true;
         result["ok"] = true;
-        result["pseudocode"] = document_text(reopened);
-        result["after_lines"] = reopened.lines.size();
+        result["pseudocode"] = document_text(regenerated);
+        result["after_lines"] = regenerated.lines.size();
         backend.report_stage("persistence verification complete", "verified");
         return result;
     };
@@ -557,16 +557,16 @@ void finalize_persistence(json& results, Backend& backend) {
             utils::hex_str(group.address) + " items="
                 + std::to_string(group.result_indices.size()));
 
-        rename_tool::PseudocodeDocument reopened;
+        rename_tool::PseudocodeDocument regenerated;
         std::string error;
-        bool reopened_ok = false;
+        bool regenerated_ok = false;
         try {
-            reopened_ok =
-                backend.reopen_pseudocode(group.address, reopened, error);
+            regenerated_ok =
+                backend.regenerate_pseudocode(group.address, regenerated, error);
         } catch (const std::exception& exception) {
             error = exception.what();
         } catch (...) {
-            error = "unknown exception while reopening pseudocode";
+            error = "unknown exception while regenerating pseudocode";
         }
 
         for (size_t index : group.result_indices) {
@@ -583,25 +583,25 @@ void finalize_persistence(json& results, Backend& backend) {
             }
             result.erase("_comment_body");
             result.erase("_clearing");
-            if (!reopened_ok) {
+            if (!regenerated_ok) {
                 result["ok"] = false;
                 result["persisted"] = false;
                 result["error"] = "Persistence verification failed: "
                     + (error.empty()
-                        ? std::string("could not reopen pseudocode")
+                        ? std::string("could not regenerate pseudocode")
                         : error);
                 continue;
             }
 
             const std::string detail = persistence_error(
-                reopened, kind, line, body, clearing);
+                regenerated, kind, line, body, clearing);
             if (!detail.empty()) {
                 result["ok"] = false;
                 result["persisted"] = false;
                 result["error"] =
                     "Persistence verification failed: " + detail;
-                result["pseudocode"] = document_text(reopened);
-                result["after_lines"] = reopened.lines.size();
+                result["pseudocode"] = document_text(regenerated);
+                result["after_lines"] = regenerated.lines.size();
                 continue;
             }
 
@@ -609,8 +609,8 @@ void finalize_persistence(json& results, Backend& backend) {
             result["persisted"] = true;
             result["verified"] = true;
             result["error"] = nullptr;
-            result["pseudocode"] = document_text(reopened);
-            result["after_lines"] = reopened.lines.size();
+            result["pseudocode"] = document_text(regenerated);
+            result["after_lines"] = regenerated.lines.size();
         }
         backend.report_stage(
             "batch persistence verification complete",

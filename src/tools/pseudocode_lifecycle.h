@@ -3,46 +3,46 @@
 #include <cstdint>
 #include <vector>
 
+/// Pure decisions behind the IDA Free pseudocode GUI integration. Pseudocode
+/// viewers are never closed: an existing viewer (the user's or the single one
+/// the MCP created) is navigated to the requested function, and a new viewer
+/// is generated from disassembly only when no pseudocode viewer is open.
 namespace pseudocode_lifecycle {
 
 using ViewerToken = std::uintptr_t;
 
-enum class Ownership {
-    user_owned,
-    mcp_temporary,
+/// Choose which open pseudocode viewer to navigate to another function: the
+/// viewer the MCP created earlier, then IDA's current pseudocode viewer, then
+/// the first open one. Returns 0 when no pseudocode viewer is open.
+ViewerToken choose_navigation_target(const std::vector<ViewerToken>& open,
+                                     ViewerToken mcp_viewer,
+                                     ViewerToken current);
+
+/// How a navigated or regenerated viewer's listing relates to the request.
+enum class ListingMatch {
+    /// The listing header is the requested function.
+    requested,
+    /// An acceptable substitute: a unique-callee wrapper listing, or a callee
+    /// listing when the caller allows one.
+    substitute,
+    /// Any other function.
+    other,
 };
 
-struct Candidate {
-    ViewerToken token = 0;
-    bool displays_requested_function = false;
+enum class ListingDecision {
+    accept,
+    /// The decompiler may still be replacing the previous listing.
+    wait,
+    fail,
 };
 
-struct Selection {
-    ViewerToken token = 0;
-    Ownership ownership = Ownership::user_owned;
-
-    explicit operator bool() const { return token != 0; }
-};
-
-bool existed_before(const std::vector<ViewerToken>& before,
-                    ViewerToken token);
-
-/// Choose the exact requested-function viewer after hx:GenPseudo. Newly
-/// created viewers are preferred over pre-existing viewers, and the current
-/// viewer is preferred within the same ownership class. A caller waiting for
-/// a new viewer can exclude pre-existing viewers.
-Selection select_generated(const std::vector<ViewerToken>& before,
-                           const std::vector<Candidate>& after,
-                           ViewerToken current,
-                           bool allow_user_owned = true);
-
-/// Identify a viewer that appeared during a failed/partial generation so it
-/// can still be cleaned up. Ambiguous sets are deliberately left untouched.
-ViewerToken select_created_for_cleanup(
-    const std::vector<ViewerToken>& before,
-    const std::vector<ViewerToken>& after,
-    ViewerToken current);
-
-bool should_close(Ownership ownership, bool keep_open = false);
+/// Decide whether a navigated viewer now shows the request. A substitute
+/// listing that is still the function the viewer showed before navigation is
+/// treated as not yet updated while `can_wait` holds, because a viewer that
+/// previously showed a callee would otherwise be accepted before the jump
+/// takes effect.
+ListingDecision judge_listing(ListingMatch match,
+                              bool shows_prior_function,
+                              bool can_wait);
 
 } // namespace pseudocode_lifecycle

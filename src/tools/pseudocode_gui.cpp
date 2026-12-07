@@ -37,58 +37,22 @@ struct GenerationState {
     std::shared_ptr<idasync::SuppressDialogs> dialog_suppression;
 };
 
-struct WidgetCloseState {
-    std::mutex mutex;
-    std::condition_variable changed;
-    TWidget* widget = nullptr;
-    std::string widget_name;
-    bool closing_seen = false;
-    bool invisible_seen = false;
-    bool idle_barrier_scheduled = false;
-    bool idle_barrier_complete = false;
-    bool idle_barrier_failed = false;
-    bool restore_previous = false;
-    TWidget* previous_widget = nullptr;
-    std::string previous_widget_name;
-};
-
 namespace {
 
 constexpr int kMaxPlaces = 50000;
 constexpr int kMaxGeneratedLines = 5000;
 
+// A substitute listing (callee or wrapper) that is still what the viewer
+// showed before the jump is given this long to be replaced before it is
+// accepted, so re-requesting a wrapper whose callee is displayed stays quick.
+constexpr auto kPriorSubstituteWait = std::chrono::seconds(5);
+
 std::timed_mutex g_operation_mutex;
-std::mutex g_close_state_mutex;
-std::shared_ptr<WidgetCloseState> g_active_close;
 
-void release_active_close(const std::shared_ptr<WidgetCloseState>& state) {
-    std::lock_guard<std::mutex> lock(g_close_state_mutex);
-    if (g_active_close == state) g_active_close.reset();
-}
-
-class CloseIdleBarrier final : public ui_request_t {
-public:
-    explicit CloseIdleBarrier(std::shared_ptr<WidgetCloseState> state)
-        : state_(std::move(state)) {}
-
-    bool idaapi run() override {
-        {
-            std::lock_guard<std::mutex> lock(state_->mutex);
-            state_->idle_barrier_complete = true;
-        }
-        state_->changed.notify_all();
-        msg(
-            "[MCP][pseudocode.lifecycle] idle barrier complete for %s\n",
-            state_->widget_name.empty()
-                ? "<unnamed pseudocode widget>"
-                : state_->widget_name.c_str());
-        release_active_close(state_);
-        return false;
-    }
-
-private:
-    std::shared_ptr<WidgetCloseState> state_;
-};
+// The pseudocode viewer the MCP created when none was open. It is kept open
+// and preferred for later navigation so user viewers move less often.
+TWidget* g_mcp_viewer = nullptr;
+std::string g_mcp_viewer_name;
 
 class GenerationIdleBarrier final : public ui_request_t {
 public:
@@ -103,74 +67,13 @@ public:
             state_->idle_barrier_complete = true;
         }
         state_->changed.notify_all();
-        msg("[MCP][pseudocode.lifecycle] generation idle barrier complete\n");
+        msg("[MCP][pseudocode] generation idle barrier complete\n");
         return false;
     }
 
 private:
     std::shared_ptr<GenerationState> state_;
 };
-
-struct LifecycleListener final : public event_listener_t {
-    ssize_t idaapi on_event(ssize_t code, va_list arguments) override {
-        if (code != ui_widget_closing && code != ui_widget_invisible) return 0;
-
-        TWidget* widget = va_arg(arguments, TWidget*);
-        std::shared_ptr<WidgetCloseState> state;
-        {
-            std::lock_guard<std::mutex> lock(g_close_state_mutex);
-            state = g_active_close;
-        }
-        if (state == nullptr || state->widget != widget) return 0;
-
-        if (code == ui_widget_closing) {
-            {
-                std::lock_guard<std::mutex> lock(state->mutex);
-                state->closing_seen = true;
-            }
-            state->changed.notify_all();
-            msg(
-                "[MCP][pseudocode.lifecycle] widget closing: %s\n",
-                state->widget_name.c_str());
-            return 0;
-        }
-
-        bool schedule_barrier = false;
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            state->invisible_seen = true;
-            if (!state->idle_barrier_scheduled) {
-                state->idle_barrier_scheduled = true;
-                schedule_barrier = true;
-            }
-        }
-        state->changed.notify_all();
-        msg(
-            "[MCP][pseudocode.lifecycle] widget invisible: %s\n",
-            state->widget_name.c_str());
-
-        if (schedule_barrier) {
-            auto* barrier = new CloseIdleBarrier(state);
-            const int request_id = execute_ui_requests(barrier, nullptr);
-            if (request_id <= 0) {
-                // The SDK transfers ownership of ui_request_t objects to
-                // execute_ui_requests(), including its error path. Do not
-                // reclaim the request here: IDA may still own it even when
-                // the returned request id reports failure.
-                {
-                    std::lock_guard<std::mutex> lock(state->mutex);
-                    state->idle_barrier_failed = true;
-                }
-                state->changed.notify_all();
-                release_active_close(state);
-            }
-        }
-        return 0;
-    }
-};
-
-LifecycleListener g_lifecycle_listener;
-bool g_lifecycle_hooked = false;
 
 bool is_pseudocode_widget(TWidget* widget) {
     return widget != nullptr && get_widget_type(widget) == BWN_PSEUDOCODE;
@@ -198,9 +101,8 @@ std::vector<TWidget*> pseudocode_widgets() {
         qsnprintf(name, sizeof(name), "Pseudocode-%c", suffix);
         add(find_widget(name));
     }
-    // IDA normally uses single-letter captions, but include the natural
-    // rollover forms so a long-lived database cannot make an old user tab
-    // look newly created merely because it lies beyond Pseudocode-Z.
+    // IDA normally uses single-letter captions; include the natural rollover
+    // forms so a viewer beyond Pseudocode-Z is still found.
     for (char first = 'A'; first <= 'Z'; ++first) {
         for (char second = 'A'; second <= 'Z'; ++second) {
             char name[32];
@@ -337,46 +239,80 @@ void capture_previous_widget(Snapshot& snapshot) {
     }
 }
 
-void copy_lifecycle(const Snapshot& source, Snapshot& destination) {
-    destination.lifecycle_started = source.lifecycle_started;
-    destination.ownership = source.ownership;
-    destination.function_address = source.function_address;
-    destination.previous_widget = source.previous_widget;
-    destination.previous_widget_name = source.previous_widget_name;
-    destination.generation = source.generation;
-}
-
+/// Replace the snapshot's listing and widget with `listing`, keeping the
+/// operation state (previous widget, requested function, generation status).
 void replace_listing(Snapshot& destination, Snapshot&& listing) {
     const bool lifecycle_started = destination.lifecycle_started;
-    const pseudocode_lifecycle::Ownership ownership = destination.ownership;
     const ea_t function_address = destination.function_address;
     TWidget* previous_widget = destination.previous_widget;
     std::string previous_widget_name = destination.previous_widget_name;
     Snapshot::GenerationStatus generation = destination.generation;
     destination = std::move(listing);
     destination.lifecycle_started = lifecycle_started;
-    destination.ownership = ownership;
     destination.function_address = function_address;
     destination.previous_widget = previous_widget;
     destination.previous_widget_name = std::move(previous_widget_name);
     destination.generation = std::move(generation);
 }
 
-TWidget* resolve_snapshot_widget(const Snapshot& snapshot) {
-    if (snapshot.widget == nullptr) return nullptr;
-    if (!snapshot.widget_name.empty()) {
-        TWidget* resolved = find_widget(snapshot.widget_name.c_str());
-        if (resolved == snapshot.widget && is_pseudocode_widget(resolved)) {
-            return resolved;
-        }
+/// Free the retained listing but keep the widget and operation state.
+void drop_listing(Snapshot& snapshot) {
+    for (place_t* place : snapshot.line_places) qfree(place);
+    snapshot.line_places.clear();
+    snapshot.document.lines.clear();
+}
+
+TWidget* resolve_widget(TWidget* widget, const std::string& name) {
+    if (widget == nullptr) return nullptr;
+    if (!name.empty()) {
+        TWidget* resolved = find_widget(name.c_str());
+        if (resolved == widget && is_pseudocode_widget(resolved)) return resolved;
     }
-    // Widget titles should be available, but an untitled temporary must not
-    // escape cleanup. Confirm the retained pointer is still in IDA's current
-    // pseudocode-widget inventory before using it.
-    for (TWidget* widget : pseudocode_widgets()) {
-        if (widget == snapshot.widget) return widget;
+    // Titles should be available, but confirm an untitled pointer is still
+    // in IDA's pseudocode-widget inventory before using it.
+    for (TWidget* candidate : pseudocode_widgets()) {
+        if (candidate == widget) return candidate;
     }
     return nullptr;
+}
+
+TWidget* resolve_snapshot_widget(const Snapshot& snapshot) {
+    return resolve_widget(snapshot.widget, snapshot.widget_name);
+}
+
+TWidget* mcp_viewer() {
+    TWidget* viewer = resolve_widget(g_mcp_viewer, g_mcp_viewer_name);
+    if (viewer == nullptr) {
+        g_mcp_viewer = nullptr;
+        g_mcp_viewer_name.clear();
+    }
+    return viewer;
+}
+
+std::string widget_title(TWidget* widget);
+
+/// Keep the MCP's viewer synchronized with a disassembly view, as a viewer
+/// opened with F5 normally is, so navigating the disassembly also moves it.
+/// A viewer already synced with any disassembly view is left as it is.
+void ensure_synced_with_disassembly(TWidget* viewer) {
+    if (viewer == nullptr) return;
+    if (const synced_group_t* group = get_synced_group(viewer)) {
+        for (const sync_source_t& source : *group) {
+            if (!source.is_widget()) continue;
+            TWidget* member = const_cast<TWidget*>(source.get_widget());
+            if (member != viewer && member != nullptr
+                && get_widget_type(member) == BWN_DISASM) {
+                return;
+            }
+        }
+    }
+    TWidget* idaview = find_disassembly_widget();
+    if (idaview == nullptr) return;
+    const bool synced = sync_sources(sync_source_t(viewer), sync_source_t(idaview), true);
+    msg("[MCP][pseudocode] %s %s with %s\n",
+        synced ? "synchronized" : "could not synchronize",
+        widget_title(viewer).c_str(),
+        widget_title(idaview).c_str());
 }
 
 void restore_previous_widget(const Snapshot& snapshot) {
@@ -407,16 +343,6 @@ bool snapshot_matches_function(const Snapshot& snapshot, ea_t function_address) 
         requested_header(function_address));
 }
 
-bool ensure_lifecycle_hook(std::string& error) {
-    if (g_lifecycle_hooked) return true;
-    if (!hook_event_listener(HT_UI, &g_lifecycle_listener, nullptr)) {
-        error = "Could not install the pseudocode widget lifecycle hook";
-        return false;
-    }
-    g_lifecycle_hooked = true;
-    return true;
-}
-
 bool schedule_generation_barrier(Snapshot& snapshot, std::string& error) {
     auto state = std::make_shared<GenerationState>();
     state->dialog_suppression =
@@ -438,11 +364,6 @@ bool schedule_generation_barrier(Snapshot& snapshot, std::string& error) {
     }
     snapshot.generation.handle = std::move(state);
     return true;
-}
-
-bool pseudocode_teardown_pending() {
-    std::lock_guard<std::mutex> lock(g_close_state_mutex);
-    return g_active_close != nullptr;
 }
 
 std::string widget_title(TWidget* widget) {
@@ -488,19 +409,15 @@ std::vector<std::string> collect_listing_preview(const std::vector<TWidget*>& wi
     return {};
 }
 
-std::vector<TWidget*> prefer_new_or_current(
-        const std::vector<TWidget*>& widgets,
-        const std::vector<ViewerToken>& before) {
-    std::vector<TWidget*> preferred;
+/// The current pseudocode viewer first, then the rest, for diagnostics.
+std::vector<TWidget*> current_first(const std::vector<TWidget*>& widgets) {
     TWidget* current = exact_current_pseudocode_widget();
+    std::vector<TWidget*> ordered;
+    if (current != nullptr) ordered.push_back(current);
     for (TWidget* widget : widgets) {
-        if (!pseudocode_lifecycle::existed_before(before, viewer_token(widget))) {
-            preferred.push_back(widget);
-        }
+        if (widget != current) ordered.push_back(widget);
     }
-    if (preferred.empty() && current != nullptr) preferred.push_back(current);
-    if (preferred.empty()) return widgets;
-    return preferred;
+    return ordered;
 }
 
 void record_generation_failure(
@@ -513,7 +430,7 @@ void record_generation_failure(
     snapshot.generation.code = code == nullptr ? std::string() : code;
     snapshot.generation.widget_titles = collect_widget_titles(widgets);
     snapshot.generation.listing_preview = collect_listing_preview(
-        prefer_new_or_current(widgets, snapshot.generation.pre_generation_viewers));
+        current_first(widgets));
     error = pseudocode_identity::format_generation_error(
         code,
         requested_header(function_address),
@@ -558,41 +475,190 @@ std::string callee_detail(const pseudocode_identity::FunctionHeader& header) {
     return detail;
 }
 
-bool try_reuse_pseudocode(ea_t function_address,
-                          Snapshot& snapshot,
-                          std::string& error) {
-    if (pseudocode_teardown_pending()) {
-        record_generation_failure(
-            snapshot,
-            error,
-            pseudocode_identity::kCodeTeardownPending,
-            function_address);
+TWidget* widget_for_token(
+        const std::vector<TWidget*>& widgets,
+        ViewerToken token) {
+    for (TWidget* widget : widgets) {
+        if (viewer_token(widget) == token) return widget;
+    }
+    return nullptr;
+}
+
+void finish_generation_request(Snapshot& snapshot) {
+    snapshot.generation.action_accepted = false;
+    snapshot.generation.pending = false;
+    snapshot.generation.needs_generation = false;
+}
+
+void record_displayed(Snapshot& snapshot,
+                      const pseudocode_identity::ListingClassification& classified,
+                      ea_t function_address) {
+    const bool displayed_callee =
+        classified.kind == pseudocode_identity::ListingKind::callee;
+    const bool displayed_wrapper =
+        classified.kind == pseudocode_identity::ListingKind::wrapper;
+    snapshot.generation.displayed_callee = displayed_callee;
+    snapshot.generation.displayed_wrapper = displayed_wrapper;
+    snapshot.generation.displayed_function_name = classified.header.name;
+    snapshot.generation.displayed_function_address = classified.header.start_ea;
+    if (!displayed_callee && !displayed_wrapper) return;
+    const auto requested = requested_header(function_address);
+    msg(
+        "[MCP][pseudocode.open] viewer displayed %s %s at %s for requested %s at %s\n",
+        displayed_callee ? "callee" : "wrapper",
+        classified.header.name.empty() ? "<unnamed>" : classified.header.name.c_str(),
+        utils::hex_str(classified.header.start_ea).c_str(),
+        requested.name.empty() ? "<unnamed>" : requested.name.c_str(),
+        utils::hex_str(function_address).c_str());
+}
+
+std::string mismatch_detail(
+        const pseudocode_identity::ListingClassification& classified) {
+    if (classified.kind == pseudocode_identity::ListingKind::callee) {
+        return callee_detail(classified.header);
+    }
+    if (classified.kind == pseudocode_identity::ListingKind::wrapper) {
+        return "listing is a unique-callee wrapper named "
+            + (classified.header.name.empty()
+                ? std::string("<unnamed>")
+                : classified.header.name);
+    }
+    return {};
+}
+
+bool finish_navigated(ea_t function_address,
+                      Snapshot& snapshot,
+                      std::string& error,
+                      FinishPolicy policy,
+                      bool retry_identity);
+
+/// Finish a generation that created a viewer from a disassembly view.
+bool finish_created(ea_t function_address,
+                    Snapshot& snapshot,
+                    std::string& error,
+                    FinishPolicy policy,
+                    bool retry_identity) {
+    // No pseudocode viewer was open before hx:GenPseudo, so the one it
+    // created is IDA's current pseudocode viewer, or else the only one open.
+    TWidget* created = exact_current_pseudocode_widget();
+    if (created == nullptr) {
+        const std::vector<TWidget*> widgets = pseudocode_widgets();
+        if (!widgets.empty()) created = widgets.front();
+    }
+    if (created == nullptr) {
+        if (retry_identity && snapshot.generation.action_accepted) return false;
+        const char* code = snapshot.generation.action_accepted
+            ? pseudocode_identity::kCodeIdentityMismatch
+            : pseudocode_identity::kCodeActionRejected;
+        record_generation_failure(snapshot, error, code, function_address,
+            "no pseudocode viewer appeared");
+        finish_generation_request(snapshot);
         return false;
     }
 
-    // Never activate or navigate a user viewer. Reading an exact match is
-    // non-mutating and avoids generating a redundant temporary tab.
-    for (TWidget* widget : pseudocode_widgets()) {
-        Snapshot candidate;
-        std::string read_error;
-        if (!read_widget(widget, candidate, read_error)
-            || !snapshot_matches_function(candidate, function_address)) {
-            continue;
-        }
-
-        copy_lifecycle(snapshot, candidate);
-        candidate.ownership = pseudocode_lifecycle::Ownership::user_owned;
-        candidate.function_address = function_address;
-        msg(
-            "[MCP][pseudocode.open] borrowed matching user viewer %s at %s\n",
-            candidate.widget_name.empty()
-                ? "<unnamed pseudocode widget>"
-                : candidate.widget_name.c_str(),
-            utils::hex_str(function_address).c_str());
-        snapshot = std::move(candidate);
-        return true;
+    // Keep the created viewer even when its listing turns out wrong, so the
+    // next call navigates it instead of generating another viewer.
+    if (created != mcp_viewer()) {
+        g_mcp_viewer = created;
+        g_mcp_viewer_name = widget_title(created);
+        ensure_synced_with_disassembly(created);
     }
-    return false;
+    snapshot.widget = created;
+    snapshot.widget_name = widget_title(created);
+    return finish_navigated(function_address, snapshot, error, policy, retry_identity);
+}
+
+/// Finish a jump inside, or a regeneration of, the snapshot's viewer.
+bool finish_navigated(ea_t function_address,
+                      Snapshot& snapshot,
+                      std::string& error,
+                      FinishPolicy policy,
+                      bool retry_identity) {
+    TWidget* widget = resolve_snapshot_widget(snapshot);
+    if (widget == nullptr) {
+        record_generation_failure(snapshot, error,
+            pseudocode_identity::kCodeIdentityMismatch, function_address,
+            "the navigated pseudocode viewer was closed");
+        finish_generation_request(snapshot);
+        return false;
+    }
+
+    const bool can_wait = retry_identity && snapshot.generation.action_accepted;
+    Snapshot listing;
+    std::string read_error;
+    if (!read_widget(widget, listing, read_error)) {
+        if (can_wait) return false;
+        record_generation_failure(snapshot, error,
+            pseudocode_identity::kCodeIdentityMismatch, function_address, read_error);
+        finish_generation_request(snapshot);
+        return false;
+    }
+
+    const auto requested = requested_header(function_address);
+    const auto classified = pseudocode_identity::classify_listing(
+        listing.document, requested, function_callees(function_address));
+    using pseudocode_identity::ListingKind;
+    pseudocode_lifecycle::ListingMatch match = pseudocode_lifecycle::ListingMatch::other;
+    if (classified.kind == ListingKind::requested) {
+        match = pseudocode_lifecycle::ListingMatch::requested;
+    } else if (classified.kind == ListingKind::wrapper
+               || (classified.kind == ListingKind::callee
+                   && policy == FinishPolicy::allow_callee)) {
+        match = pseudocode_lifecycle::ListingMatch::substitute;
+    }
+
+    const auto& prior = snapshot.generation.prior_header;
+    const bool has_prior = prior.start_ea != BADADDR || !prior.name.empty();
+    const bool shows_prior = has_prior && pseudocode_identity::headers_match(
+        pseudocode_identity::parse_first_header(listing.document), prior);
+    const bool substitute_can_wait = can_wait
+        && std::chrono::steady_clock::now() - snapshot.generation.submitted_at
+            < kPriorSubstituteWait;
+    const auto decision = pseudocode_lifecycle::judge_listing(
+        match,
+        shows_prior,
+        match == pseudocode_lifecycle::ListingMatch::substitute
+            ? substitute_can_wait
+            : can_wait);
+
+    if (decision == pseudocode_lifecycle::ListingDecision::wait) return false;
+
+    if (decision == pseudocode_lifecycle::ListingDecision::fail) {
+        std::string detail = mismatch_detail(classified);
+        if (detail.empty() && shows_prior) {
+            detail = "the viewer still shows the function it displayed before the jump";
+        }
+        const char* code = snapshot.generation.action_accepted
+            ? pseudocode_identity::kCodeIdentityMismatch
+            : pseudocode_identity::kCodeActionRejected;
+        if (!snapshot.generation.action_accepted
+            && snapshot.generation.kind == GenerationKind::navigate) {
+            detail = "IDA rejected the jump inside the pseudocode viewer"
+                + (detail.empty() ? std::string() : "; " + detail);
+        }
+        record_generation_failure(snapshot, error, code, function_address, detail);
+        finish_generation_request(snapshot);
+        return false;
+    }
+
+    record_displayed(snapshot, classified, function_address);
+    replace_listing(snapshot, std::move(listing));
+    finish_generation_request(snapshot);
+    return true;
+}
+
+/// Re-activate whatever open() activated, for a second submit attempt.
+bool reactivate_for_submit(Snapshot& snapshot, std::string& error) {
+    if (snapshot.generation.kind == GenerationKind::create_from_disassembly) {
+        return activate_stable_idaview(snapshot.function_address, error);
+    }
+    TWidget* widget = resolve_snapshot_widget(snapshot);
+    if (widget == nullptr) {
+        error = "The pseudocode viewer chosen for navigation was closed";
+        return false;
+    }
+    activate_widget(widget, true);
+    return true;
 }
 
 } // namespace
@@ -611,7 +677,6 @@ Snapshot::Snapshot(Snapshot&& other) noexcept
       document(std::move(other.document)),
       line_places(std::move(other.line_places)),
       lifecycle_started(other.lifecycle_started),
-      ownership(other.ownership),
       function_address(other.function_address),
       previous_widget(other.previous_widget),
       previous_widget_name(std::move(other.previous_widget_name)),
@@ -631,7 +696,6 @@ Snapshot& Snapshot::operator=(Snapshot&& other) noexcept {
     document = std::move(other.document);
     line_places = std::move(other.line_places);
     lifecycle_started = other.lifecycle_started;
-    ownership = other.ownership;
     function_address = other.function_address;
     previous_widget = other.previous_widget;
     previous_widget_name = std::move(other.previous_widget_name);
@@ -655,7 +719,6 @@ void Snapshot::abandon() {
     widget_name.clear();
     widget = nullptr;
     lifecycle_started = false;
-    ownership = pseudocode_lifecycle::Ownership::user_owned;
     function_address = BADADDR;
     previous_widget = nullptr;
     previous_widget_name.clear();
@@ -671,102 +734,79 @@ std::string Snapshot::text() const {
     return result;
 }
 
-void finish_generation_request(Snapshot& snapshot) {
-    snapshot.generation.pre_generation_viewers.clear();
-    snapshot.generation.action_accepted = false;
-    snapshot.generation.pending = false;
-    snapshot.generation.needs_generation = false;
-}
-
-void claim_created_for_cleanup(
-        Snapshot& snapshot,
-        const std::vector<TWidget*>& after_widgets,
-        const std::vector<ViewerToken>& after,
-        ViewerToken current_token,
-        ea_t function_address) {
-    const ViewerToken cleanup_token =
-        pseudocode_lifecycle::select_created_for_cleanup(
-            snapshot.generation.pre_generation_viewers, after, current_token);
-    if (cleanup_token == 0) return;
-    for (TWidget* widget : after_widgets) {
-        if (viewer_token(widget) != cleanup_token) continue;
-        snapshot.widget = widget;
-        snapshot.widget_name = widget_title(widget);
-        snapshot.ownership = pseudocode_lifecycle::Ownership::mcp_temporary;
-        snapshot.function_address = function_address;
-        return;
-    }
-}
-
-TWidget* widget_for_token(
-        const std::vector<TWidget*>& widgets,
-        ViewerToken token) {
-    for (TWidget* widget : widgets) {
-        if (viewer_token(widget) == token) return widget;
-    }
-    return nullptr;
-}
-
 bool open(ea_t function_address,
           Snapshot& snapshot,
           std::string& error,
           OpenMode mode) {
     capture_previous_widget(snapshot);
-    snapshot.generation.needs_generation = false;
-    snapshot.generation.displayed_callee = false;
-    snapshot.generation.displayed_wrapper = false;
-    snapshot.generation.displayed_function_name.clear();
-    snapshot.generation.displayed_function_address = BADADDR;
-    snapshot.generation.code.clear();
-    snapshot.generation.widget_titles.clear();
-    snapshot.generation.listing_preview.clear();
-
-    // A retry within one interactive operation should keep using its own
-    // healthy viewer instead of generating another one.
-    if (resolve_snapshot_widget(snapshot) != nullptr) {
-        Snapshot current_listing;
-        std::string read_error;
-        if (read_widget(snapshot.widget, current_listing, read_error)
-            && snapshot_matches_function(current_listing, function_address)) {
-            replace_listing(snapshot, std::move(current_listing));
-            snapshot.function_address = function_address;
-            if (mode != OpenMode::reuse_existing) {
-                activate_widget(snapshot.widget, true);
-            }
-            return true;
-        }
-        if (snapshot.ownership ==
-                pseudocode_lifecycle::Ownership::mcp_temporary) {
-            error = "The MCP-owned pseudocode viewer no longer displays the "
-                    "requested function; clean it up before opening another";
-            return false;
-        }
-    }
-
-    if (mode == OpenMode::reuse_existing) {
-        std::string reuse_error;
-        if (try_reuse_pseudocode(function_address, snapshot, reuse_error)) {
-            return true;
-        }
-        if (!reuse_error.empty()) {
-            error = std::move(reuse_error);
-            return false;
-        }
-    }
-
-    if (pseudocode_teardown_pending()) {
-        record_generation_failure(
-            snapshot,
-            error,
-            pseudocode_identity::kCodeTeardownPending,
-            function_address);
-        return false;
-    }
-
+    snapshot.generation = {};
     snapshot.function_address = function_address;
-    snapshot.generation.pre_generation_viewers =
-        viewer_tokens(pseudocode_widgets());
+
+    // A viewer that already shows the function: the operation's own viewer
+    // first, then any open one.
+    TWidget* showing = nullptr;
+    Snapshot listing;
+    if (TWidget* own = resolve_snapshot_widget(snapshot)) {
+        std::string read_error;
+        if (read_widget(own, listing, read_error)
+            && snapshot_matches_function(listing, function_address)) {
+            showing = own;
+        }
+    }
+    if (showing == nullptr) {
+        for (TWidget* widget : pseudocode_widgets()) {
+            Snapshot candidate;
+            std::string read_error;
+            if (read_widget(widget, candidate, read_error)
+                && snapshot_matches_function(candidate, function_address)) {
+                showing = widget;
+                listing = std::move(candidate);
+                break;
+            }
+        }
+    }
+    if (showing != nullptr) {
+        replace_listing(snapshot, std::move(listing));
+        if (mode == OpenMode::regenerate) {
+            snapshot.generation.kind = GenerationKind::regenerate;
+            snapshot.generation.prior_header = requested_header(function_address);
+            snapshot.generation.needs_generation = true;
+            activate_widget(showing, true);
+        } else if (mode == OpenMode::interactive) {
+            activate_widget(showing, true);
+        }
+        return true;
+    }
+
+    // Navigate an open viewer to the function.
+    const std::vector<TWidget*> widgets = pseudocode_widgets();
+    const ViewerToken target_token = pseudocode_lifecycle::choose_navigation_target(
+        viewer_tokens(widgets),
+        viewer_token(mcp_viewer()),
+        viewer_token(exact_current_pseudocode_widget()));
+    if (TWidget* target = widget_for_token(widgets, target_token)) {
+        if (target == mcp_viewer()) ensure_synced_with_disassembly(target);
+        Snapshot prior;
+        std::string read_error;
+        if (read_widget(target, prior, read_error)) {
+            snapshot.generation.prior_header =
+                pseudocode_identity::parse_first_header(prior.document);
+        }
+        drop_listing(snapshot);
+        snapshot.widget = target;
+        snapshot.widget_name = widget_title(target);
+        snapshot.generation.kind = GenerationKind::navigate;
+        snapshot.generation.needs_generation = true;
+        activate_widget(target, true);
+        return true;
+    }
+
+    // No pseudocode viewer is open: generate one from disassembly.
+    drop_listing(snapshot);
+    snapshot.widget = nullptr;
+    snapshot.widget_name.clear();
     if (!activate_stable_idaview(function_address, error)) return false;
+    snapshot.generation.kind = GenerationKind::create_from_disassembly;
     snapshot.generation.needs_generation = true;
     return true;
 }
@@ -776,43 +816,49 @@ bool submit_generation(Snapshot& snapshot, std::string& error) {
     if (snapshot.generation.pending) return true;
 
     const ea_t function_address = snapshot.function_address;
-    if (pseudocode_teardown_pending()) {
-        snapshot.generation.needs_generation = false;
-        record_generation_failure(
-            snapshot,
-            error,
-            pseudocode_identity::kCodeTeardownPending,
-            function_address);
-        return false;
+    const GenerationKind kind = snapshot.generation.kind;
+    if (kind == GenerationKind::create_from_disassembly) {
+        if (!current_widget_is_disassembly()
+            || !screen_is_requested_function(function_address)) {
+            const std::string detail = current_widget_is_disassembly()
+                ? "disassembly is not at the requested function"
+                : "current widget is not disassembly";
+            record_generation_failure(snapshot, error,
+                pseudocode_identity::kCodeNotDisassembly, function_address, detail);
+            return false;
+        }
+    } else {
+        TWidget* target = resolve_snapshot_widget(snapshot);
+        if (target == nullptr || get_current_widget() != target) {
+            record_generation_failure(snapshot, error,
+                pseudocode_identity::kCodeNotTargetPseudocode, function_address,
+                target == nullptr
+                    ? "the chosen pseudocode viewer was closed"
+                    : "target viewer is " + snapshot.widget_name);
+            return false;
+        }
     }
-
-    if (!current_widget_is_disassembly()
-        || !screen_is_requested_function(function_address)) {
-        const std::string detail = current_widget_is_disassembly()
-            ? "disassembly is not at the requested function"
-            : "current widget is not disassembly";
-        record_generation_failure(
-            snapshot,
-            error,
-            pseudocode_identity::kCodeNotDisassembly,
-            function_address,
-            detail);
-        return false;
-    }
-
-    snapshot.generation.pre_generation_viewers =
-        viewer_tokens(pseudocode_widgets());
 
     // Unsupported architectures and per-function decompilation failures can
-    // raise a modal ui_mbox from hx:GenPseudo. A modal left behind blocks the
-    // next MCP UI request indefinitely, so dismiss it semantically through
+    // raise a modal ui_mbox from the decompiler. A modal left behind blocks
+    // the next MCP UI request indefinitely, so dismiss it semantically through
     // the installed UI notification hook while the action is active.
     idasync::SuppressDialogs suppress_dialogs;
-    snapshot.generation.action_accepted = process_ui_action("hx:GenPseudo");
+    if (kind == GenerationKind::navigate) {
+        // A jump while a pseudocode viewer is current is handled by that
+        // viewer: it decompiles the target function in place.
+        snapshot.generation.action_accepted =
+            jumpto(function_address, -1, UIJMP_ACTIVATE);
+    } else {
+        // On a disassembly view hx:GenPseudo opens a viewer; inside a
+        // pseudocode viewer it re-decompiles the displayed function.
+        snapshot.generation.action_accepted = process_ui_action("hx:GenPseudo");
+    }
+    snapshot.generation.code.clear();
+    snapshot.generation.submitted_at = std::chrono::steady_clock::now();
     snapshot.generation.pending = true;
     snapshot.generation.needs_generation = false;
-    if (!schedule_generation_barrier(snapshot, error)) return false;
-    return true;
+    return schedule_generation_barrier(snapshot, error);
 }
 
 bool finish_open(ea_t function_address,
@@ -828,190 +874,10 @@ bool finish_open(ea_t function_address,
         }
         return true;
     }
-
-    const std::vector<TWidget*> after_widgets = pseudocode_widgets();
-    const std::vector<ViewerToken> after = viewer_tokens(after_widgets);
-    TWidget* exact_current = exact_current_pseudocode_widget();
-    const ViewerToken current_token = viewer_token(exact_current);
-    const auto callees = function_callees(function_address);
-    const auto requested = requested_header(function_address);
-
-    struct ReadCandidate {
-        TWidget* widget = nullptr;
-        Snapshot listing;
-        pseudocode_identity::ListingClassification classified;
-    };
-    std::vector<ReadCandidate> reads;
-    reads.reserve(after_widgets.size());
-    std::vector<pseudocode_lifecycle::Candidate> requested_candidates;
-    std::vector<pseudocode_lifecycle::Candidate> callee_candidates;
-    std::vector<pseudocode_lifecycle::Candidate> wrapper_candidates;
-    requested_candidates.reserve(after_widgets.size());
-    callee_candidates.reserve(after_widgets.size());
-    wrapper_candidates.reserve(after_widgets.size());
-    std::vector<std::string> preview_source;
-    for (TWidget* widget : after_widgets) {
-        ReadCandidate read;
-        read.widget = widget;
-        std::string read_error;
-        if (read_widget(widget, read.listing, read_error)) {
-            read.classified = pseudocode_identity::classify_listing(
-                read.listing.document, requested, callees);
-            if (preview_source.empty()) {
-                preview_source = pseudocode_identity::first_listing_lines(
-                    read.listing.document);
-            }
-        }
-        requested_candidates.push_back({
-            viewer_token(widget),
-            read.classified.kind == pseudocode_identity::ListingKind::requested,
-        });
-        callee_candidates.push_back({
-            viewer_token(widget),
-            read.classified.kind == pseudocode_identity::ListingKind::callee,
-        });
-        wrapper_candidates.push_back({
-            viewer_token(widget),
-            read.classified.kind == pseudocode_identity::ListingKind::wrapper,
-        });
-        reads.push_back(std::move(read));
+    if (snapshot.generation.kind == GenerationKind::create_from_disassembly) {
+        return finish_created(function_address, snapshot, error, policy, retry_identity);
     }
-
-    const bool allow_user_owned = policy == FinishPolicy::allow_callee;
-    auto select = [&](bool include_user_owned) {
-        const auto from_pool = [&](const std::vector<pseudocode_lifecycle::Candidate>& pool) {
-            return pseudocode_lifecycle::select_generated(
-                snapshot.generation.pre_generation_viewers, pool, current_token,
-                include_user_owned);
-        };
-        auto selection = from_pool(requested_candidates);
-        if (!selection && allow_user_owned) selection = from_pool(callee_candidates);
-        if (!selection) selection = from_pool(wrapper_candidates);
-        return selection;
-    };
-
-    // Let newly generated output arrive before considering pre-existing tabs.
-    // An unverified new viewer is only useful for cleanup.
-    auto selected = select(false);
-    if (!selected && retry_identity && snapshot.generation.action_accepted) {
-        return false;
-    }
-    if (!selected && snapshot.generation.action_accepted) {
-        const auto& before = snapshot.generation.pre_generation_viewers;
-        const bool has_new_viewer = std::any_of(after.begin(), after.end(),
-            [&](ViewerToken token) {
-                return !pseudocode_lifecycle::existed_before(before, token);
-            });
-        if (!has_new_viewer) selected = select(true);
-    }
-
-    snapshot.generation.widget_titles = collect_widget_titles(after_widgets);
-    if (preview_source.empty()) {
-        snapshot.generation.listing_preview = collect_listing_preview(
-            prefer_new_or_current(
-                after_widgets, snapshot.generation.pre_generation_viewers));
-    } else {
-        snapshot.generation.listing_preview = std::move(preview_source);
-    }
-
-    if (selected
-        && selected.ownership !=
-            pseudocode_lifecycle::Ownership::mcp_temporary
-        && !allow_user_owned) {
-        claim_created_for_cleanup(
-            snapshot, after_widgets, after, current_token, function_address);
-        record_generation_failure(
-            snapshot,
-            error,
-            pseudocode_identity::kCodeIdentityMismatch,
-            function_address,
-            "generation selected a pre-existing user-owned viewer; refusing "
-            "to repurpose or close it");
-        finish_generation_request(snapshot);
-        return false;
-    }
-
-    if (!selected) {
-        claim_created_for_cleanup(
-            snapshot, after_widgets, after, current_token, function_address);
-        std::string detail;
-        for (const ReadCandidate& read : reads) {
-            if (read.classified.kind ==
-                    pseudocode_identity::ListingKind::callee) {
-                detail = callee_detail(read.classified.header);
-                break;
-            }
-            if (detail.empty()
-                && read.classified.kind ==
-                    pseudocode_identity::ListingKind::wrapper) {
-                detail = "listing is a unique-callee wrapper named "
-                    + (read.classified.header.name.empty()
-                        ? std::string("<unnamed>")
-                        : read.classified.header.name);
-            }
-        }
-        const char* code = snapshot.generation.action_accepted
-            ? pseudocode_identity::kCodeIdentityMismatch
-            : pseudocode_identity::kCodeActionRejected;
-        record_generation_failure(
-            snapshot, error, code, function_address, detail);
-        finish_generation_request(snapshot);
-        return false;
-    }
-
-    TWidget* selected_widget = widget_for_token(after_widgets, selected.token);
-    if (selected_widget == nullptr) {
-        finish_generation_request(snapshot);
-        record_generation_failure(
-            snapshot,
-            error,
-            pseudocode_identity::kCodeIdentityMismatch,
-            function_address,
-            "selected viewer disappeared");
-        return false;
-    }
-
-    // Set ownership before replacing the listing so partial failures still
-    // clean up a newly-created viewer.
-    snapshot.widget = selected_widget;
-    snapshot.widget_name = widget_title(selected_widget);
-    snapshot.ownership = selected.ownership;
-    snapshot.function_address = function_address;
-
-    for (ReadCandidate& read : reads) {
-        if (read.widget != selected_widget) continue;
-        const bool displayed_callee = read.classified.kind ==
-            pseudocode_identity::ListingKind::callee;
-        const bool displayed_wrapper = read.classified.kind ==
-            pseudocode_identity::ListingKind::wrapper;
-        snapshot.generation.displayed_callee = displayed_callee;
-        snapshot.generation.displayed_wrapper = displayed_wrapper;
-        snapshot.generation.displayed_function_name =
-            read.classified.header.name;
-        snapshot.generation.displayed_function_address =
-            read.classified.header.start_ea;
-        if (displayed_callee || displayed_wrapper) {
-            msg(
-                "[MCP][pseudocode.open] hx:GenPseudo displayed %s %s at %s "
-                "for requested %s at %s\n",
-                displayed_callee ? "callee" : "wrapper",
-                read.classified.header.name.empty()
-                    ? "<unnamed>"
-                    : read.classified.header.name.c_str(),
-                utils::hex_str(read.classified.header.start_ea).c_str(),
-                requested.name.empty() ? "<unnamed>" : requested.name.c_str(),
-                utils::hex_str(function_address).c_str());
-        }
-        replace_listing(snapshot, std::move(read.listing));
-        finish_generation_request(snapshot);
-        return true;
-    }
-
-    record_generation_failure(snapshot, error,
-        pseudocode_identity::kCodeIdentityMismatch, function_address,
-        "selected viewer has no verified listing");
-    finish_generation_request(snapshot);
-    return false;
+    return finish_navigated(function_address, snapshot, error, policy, retry_identity);
 }
 
 bool open_generated(ea_t function_address,
@@ -1033,19 +899,19 @@ bool open_generated(ea_t function_address,
             return submit_generation(snapshot, inner);
         };
         if (!run_on_main(submit, error)) {
-            if (snapshot.generation.code ==
-                    pseudocode_identity::kCodeNotDisassembly) {
-                std::string activate_error;
-                run_on_main(
-                    [&](std::string& inner) {
-                        return activate_stable_idaview(
-                            function_address, inner);
-                    },
-                    activate_error);
-                if (!run_on_main(submit, error)) return false;
-            } else {
+            const std::string& code = snapshot.generation.code;
+            if (code != pseudocode_identity::kCodeNotDisassembly
+                && code != pseudocode_identity::kCodeNotTargetPseudocode) {
                 return false;
             }
+            // Activation can take one more UI turn to settle.
+            std::string activate_error;
+            run_on_main(
+                [&](std::string& inner) {
+                    return reactivate_for_submit(snapshot, inner);
+                },
+                activate_error);
+            if (!run_on_main(submit, error)) return false;
         }
     }
 
@@ -1053,8 +919,9 @@ bool open_generated(ea_t function_address,
         if (!wait_for_generation(snapshot, 15.0, error)) return false;
     }
 
-    // The idle barrier only signals that IDA yielded after F5. The cloud
-    // decompiler can still be working, so wait on the MCP worker between reads.
+    // The idle barrier only signals that IDA yielded after the action. The
+    // cloud decompiler can still be working, so wait on the MCP worker
+    // between reads.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
     while (true) {
         const bool retry_identity = snapshot.generation.pending
@@ -1154,8 +1021,8 @@ bool move_cursor(const Snapshot& snapshot,
 bool activate_stable_idaview(ea_t address, std::string& error) {
     // UIJMP_IDAVIEW chooses an IDA view for the address, but IDA Free can
     // leave a desktop-restored pseudocode tab current until the next UI turn.
-    // Explicitly activate a concrete disassembly widget first. The close path
-    // runs in a later callback and verifies that this activation has settled.
+    // Explicitly activate a concrete disassembly widget first; the next UI
+    // turn verifies that this activation has settled before hx:GenPseudo.
     TWidget* idaview = find_disassembly_widget();
     if (idaview == nullptr) {
         idaview = open_disasm_window("MCP Navigation");
@@ -1176,206 +1043,9 @@ bool activate_stable_idaview(ea_t address, std::string& error) {
     return true;
 }
 
-bool prepare_cleanup(Snapshot& snapshot,
-                     bool& needs_close,
-                     std::string& error) {
-    needs_close = false;
-    if (!snapshot.lifecycle_started) {
-        snapshot.clear();
-        return true;
-    }
-
-    // Even when the generation barrier was rejected or timed out, this later
-    // UI callback can still discover a viewer that appeared after the action.
-    // Ignore the read result here; finish_open() retains unambiguous ownership
-    // specifically so the finally path can close a partially-created viewer.
-    if (snapshot.generation.pending) {
-        std::string ignored_finish_error;
-        finish_open(
-            snapshot.function_address, snapshot, ignored_finish_error);
-    }
-
-    if (!pseudocode_lifecycle::should_close(snapshot.ownership)) {
-        restore_previous_widget(snapshot);
-        snapshot.clear();
-        return true;
-    }
-
-    if (resolve_snapshot_widget(snapshot) == nullptr) {
-        restore_previous_widget(snapshot);
-        snapshot.clear();
-        return true;
-    }
-
-    const ea_t address = snapshot.function_address == BADADDR
-        ? get_screen_ea()
-        : snapshot.function_address;
-    if (!activate_stable_idaview(address, error)) return false;
-    needs_close = true;
-    return true;
-}
-
-bool close_temporary(Snapshot& snapshot,
-                     WidgetCloseHandle& handle,
-                     std::string& error) {
-    if (!pseudocode_lifecycle::should_close(snapshot.ownership)) {
-        error = "Refusing to close a user-owned pseudocode viewer";
-        return false;
-    }
-    TWidget* widget = resolve_snapshot_widget(snapshot);
-    if (widget == nullptr) {
-        restore_previous_widget(snapshot);
-        snapshot.clear();
-        return true;
-    }
-    if (!ensure_lifecycle_hook(error)) return false;
-
-    TWidget* current = get_current_widget();
-    if (current == widget
-        || (current != nullptr && get_widget_type(current) == BWN_PSEUDOCODE)) {
-        error = "Refusing to close temporary pseudocode while it is still "
-                "IDA's current view";
-        return false;
-    }
-
-    auto state = std::make_shared<WidgetCloseState>();
-    state->widget = widget;
-    state->widget_name = snapshot.widget_name;
-    state->restore_previous = true;
-    state->previous_widget = snapshot.previous_widget;
-    state->previous_widget_name = snapshot.previous_widget_name;
-    {
-        std::lock_guard<std::mutex> lock(g_close_state_mutex);
-        if (g_active_close != nullptr) {
-            error = "Another pseudocode widget teardown is still pending";
-            return false;
-        }
-        g_active_close = state;
-    }
-
+void release(Snapshot& snapshot) {
+    restore_previous_widget(snapshot);
     snapshot.clear();
-    handle = state;
-    close_widget(widget, WCLS_SAVE | WCLS_NO_CONTEXT);
-    return true;
-}
-
-bool close_for_reopen(Snapshot& snapshot,
-                      WidgetCloseHandle& handle,
-                      std::string& error) {
-    if (!pseudocode_lifecycle::should_close(snapshot.ownership)) {
-        error = "Refusing persistence close on a user-owned pseudocode viewer";
-        return false;
-    }
-    TWidget* widget = resolve_snapshot_widget(snapshot);
-    if (widget == nullptr) {
-        error = "Pseudocode widget disappeared before close";
-        return false;
-    }
-    if (!ensure_lifecycle_hook(error)) return false;
-
-    TWidget* current = get_current_widget();
-    if (current == widget
-        || (current != nullptr && get_widget_type(current) == BWN_PSEUDOCODE)) {
-        error = "Refusing to close pseudocode while it is still IDA's current view";
-        return false;
-    }
-
-    auto state = std::make_shared<WidgetCloseState>();
-    state->widget = widget;
-    state->widget_name = snapshot.widget_name;
-    {
-        std::lock_guard<std::mutex> lock(g_close_state_mutex);
-        if (g_active_close != nullptr) {
-            error = "Another pseudocode widget teardown is still pending";
-            return false;
-        }
-        g_active_close = state;
-    }
-
-    const bool lifecycle_started = snapshot.lifecycle_started;
-    TWidget* previous_widget = snapshot.previous_widget;
-    std::string previous_widget_name = snapshot.previous_widget_name;
-    snapshot.clear();
-    // Persistence verification reopens before final cleanup. Preserve the
-    // original user-active widget across the intermediate close/reopen.
-    snapshot.lifecycle_started = lifecycle_started;
-    snapshot.previous_widget = previous_widget;
-    snapshot.previous_widget_name = std::move(previous_widget_name);
-    handle = state;
-    close_widget(widget, WCLS_SAVE | WCLS_NO_CONTEXT);
-    return true;
-}
-
-bool wait_for_close(const WidgetCloseHandle& handle,
-                    double timeout_seconds,
-                    std::string& error) {
-    if (handle == nullptr) {
-        error = "Pseudocode close wait handle is missing";
-        return false;
-    }
-
-    std::unique_lock<std::mutex> lock(handle->mutex);
-    const bool signaled = handle->changed.wait_for(
-        lock,
-        std::chrono::duration<double>(timeout_seconds),
-        [&handle]() {
-            return handle->idle_barrier_complete
-                || handle->idle_barrier_failed;
-        });
-    if (!signaled) {
-        error = "Pseudocode widget teardown timed out waiting for "
-            "ui_widget_invisible and the idle-loop barrier"
-            " (closing=" + std::string(handle->closing_seen ? "yes" : "no")
-            + ", invisible="
-            + std::string(handle->invisible_seen ? "yes" : "no") + ")";
-        return false;
-    }
-    if (handle->idle_barrier_failed) {
-        error = "IDA rejected the pseudocode teardown idle-loop barrier";
-        return false;
-    }
-
-    return true;
-}
-
-bool restore_after_close(const WidgetCloseHandle& handle,
-                         std::string& error) {
-    if (handle == nullptr) {
-        error = "Pseudocode close restoration handle is missing";
-        return false;
-    }
-
-    bool barrier_complete = false;
-    bool restore_previous = false;
-    TWidget* previous_widget = nullptr;
-    std::string previous_widget_name;
-    {
-        std::lock_guard<std::mutex> lock(handle->mutex);
-        barrier_complete = handle->idle_barrier_complete;
-        restore_previous = handle->restore_previous;
-        previous_widget = handle->previous_widget;
-        previous_widget_name = handle->previous_widget_name;
-    }
-    if (!barrier_complete) {
-        error = "Refusing to restore a widget before pseudocode teardown "
-                "reached its idle-loop barrier";
-        return false;
-    }
-    if (!restore_previous || previous_widget_name.empty()) return true;
-
-    TWidget* resolved = find_widget(previous_widget_name.c_str());
-    if (resolved == nullptr || resolved != previous_widget) {
-        msg(
-            "[MCP][pseudocode.lifecycle] previous widget disappeared: %s\n",
-            previous_widget_name.c_str());
-        return true;
-    }
-
-    activate_widget(resolved, true);
-    msg(
-        "[MCP][pseudocode.lifecycle] restored active widget: %s\n",
-        previous_widget_name.c_str());
-    return true;
 }
 
 } // namespace pseudocode_gui

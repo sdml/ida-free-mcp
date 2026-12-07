@@ -29,7 +29,6 @@ static bool g_debug = false;
 
 struct DecompileCallState {
     pseudocode_gui::Snapshot snapshot;
-    pseudocode_gui::WidgetCloseHandle close_handle;
     ea_t function_address = BADADDR;
     std::string address_text;
 
@@ -157,56 +156,11 @@ static bool cleanup_decompile(
     std::string generation_error;
     const bool generation_settled = pseudocode_gui::wait_for_generation(
         state->snapshot, 15.0, generation_error);
-    const json prepared = idasync::execute_on_main_thread(
+    idasync::execute_on_main_thread(
         [state]() {
-            bool needs_close = false;
-            std::string cleanup_error;
-            const bool ok = pseudocode_gui::prepare_cleanup(
-                state->snapshot, needs_close, cleanup_error);
-            return json{
-                {"ok", ok},
-                {"needs_close", needs_close},
-                {"error", cleanup_error},
-            };
+            pseudocode_gui::release(state->snapshot);
+            return json{{"ok", true}};
         }, nullptr, 60.0);
-    if (!prepared.value("ok", false)) {
-        error = prepared.value(
-            "error", std::string("Could not prepare pseudocode cleanup"));
-        return false;
-    }
-    if (!prepared.value("needs_close", false)) {
-        if (!generation_settled) error = generation_error;
-        return generation_settled;
-    }
-
-    const json submitted = idasync::execute_on_main_thread(
-        [state]() {
-            std::string cleanup_error;
-            const bool ok = pseudocode_gui::close_temporary(
-                state->snapshot, state->close_handle, cleanup_error);
-            return json{{"ok", ok}, {"error", cleanup_error}};
-        }, nullptr, 60.0);
-    if (!submitted.value("ok", false)) {
-        error = submitted.value(
-            "error", std::string("Could not close temporary pseudocode"));
-        return false;
-    }
-    if (!pseudocode_gui::wait_for_close(state->close_handle, 15.0, error)) {
-        return false;
-    }
-    const json restored = idasync::execute_on_main_thread(
-        [state]() {
-            std::string restore_error;
-            const bool ok = pseudocode_gui::restore_after_close(
-                state->close_handle, restore_error);
-            return json{{"ok", ok}, {"error", restore_error}};
-        }, nullptr, 60.0);
-    if (!restored.value("ok", false)) {
-        error = restored.value(
-            "error", std::string("Could not restore the previous IDA widget"));
-        return false;
-    }
-    state->close_handle.reset();
     if (!generation_settled) error = generation_error;
     return generation_settled;
 }
@@ -304,52 +258,10 @@ public:
                 snapshot_, 15.0, generation_error)) {
             throw std::runtime_error(generation_error);
         }
-        const json prepared = dispatch([](
-                const std::shared_ptr<IdaFreePseudocodeAreaBackend>& self) {
-            bool needs_close = false;
-            std::string cleanup_error;
-            const bool ok = pseudocode_gui::prepare_cleanup(
-                self->snapshot_, needs_close, cleanup_error);
-            return json{
-                {"ok", ok},
-                {"needs_close", needs_close},
-                {"error", cleanup_error},
-            };
+        dispatch([](const std::shared_ptr<IdaFreePseudocodeAreaBackend>& self) {
+            pseudocode_gui::release(self->snapshot_);
+            return json{{"ok", true}};
         });
-        if (!prepared.value("ok", false)) {
-            throw std::runtime_error(prepared.value(
-                "error", std::string("Could not prepare pseudocode cleanup")));
-        }
-        if (prepared.value("needs_close", false)) {
-            const json submitted = dispatch([](
-                    const std::shared_ptr<IdaFreePseudocodeAreaBackend>& self) {
-                std::string cleanup_error;
-                const bool ok = pseudocode_gui::close_temporary(
-                    self->snapshot_, self->close_handle_, cleanup_error);
-                return json{{"ok", ok}, {"error", cleanup_error}};
-            });
-            if (!submitted.value("ok", false)) {
-                throw std::runtime_error(submitted.value(
-                    "error", std::string("Could not close temporary pseudocode")));
-            }
-            std::string wait_error;
-            if (!pseudocode_gui::wait_for_close(
-                    close_handle_, 15.0, wait_error)) {
-                throw std::runtime_error(wait_error);
-            }
-            const json restored = dispatch([](
-                    const std::shared_ptr<IdaFreePseudocodeAreaBackend>& self) {
-                std::string restore_error;
-                const bool ok = pseudocode_gui::restore_after_close(
-                    self->close_handle_, restore_error);
-                return json{{"ok", ok}, {"error", restore_error}};
-            });
-            if (!restored.value("ok", false)) {
-                throw std::runtime_error(restored.value(
-                    "error", std::string("Could not restore the previous IDA widget")));
-            }
-            close_handle_.reset();
-        }
         before_.lines.clear();
         trace("item cleanup complete");
     }
@@ -407,7 +319,7 @@ public:
                 function_address,
                 snapshot_,
                 error,
-                pseudocode_gui::OpenMode::temporary,
+                pseudocode_gui::OpenMode::interactive,
                 pseudocode_gui::FinishPolicy::exact_function,
                 run_on_main)) {
             if (error.empty()) error = "Pseudocode generation failed";
@@ -585,7 +497,6 @@ private:
     std::string action_;
     std::string scope_;
     rename_tool::PseudocodeDocument before_;
-    pseudocode_gui::WidgetCloseHandle close_handle_;
     pseudocode_gui::Snapshot snapshot_;
 };
 
@@ -704,52 +615,10 @@ public:
                 snapshot_, 15.0, generation_error)) {
             throw std::runtime_error(generation_error);
         }
-        const json prepared = dispatch([](
-                const std::shared_ptr<IdaFreePseudocodeCommentBackend>& self) {
-            bool needs_close = false;
-            std::string cleanup_error;
-            const bool ok = pseudocode_gui::prepare_cleanup(
-                self->snapshot_, needs_close, cleanup_error);
-            return json{
-                {"ok", ok},
-                {"needs_close", needs_close},
-                {"error", cleanup_error},
-            };
+        dispatch([](const std::shared_ptr<IdaFreePseudocodeCommentBackend>& self) {
+            pseudocode_gui::release(self->snapshot_);
+            return json{{"ok", true}};
         });
-        if (!prepared.value("ok", false)) {
-            throw std::runtime_error(prepared.value(
-                "error", std::string("Could not prepare pseudocode cleanup")));
-        }
-        if (prepared.value("needs_close", false)) {
-            const json submitted = dispatch([](
-                    const std::shared_ptr<IdaFreePseudocodeCommentBackend>& self) {
-                std::string cleanup_error;
-                const bool ok = pseudocode_gui::close_temporary(
-                    self->snapshot_, self->close_handle_, cleanup_error);
-                return json{{"ok", ok}, {"error", cleanup_error}};
-            });
-            if (!submitted.value("ok", false)) {
-                throw std::runtime_error(submitted.value(
-                    "error", std::string("Could not close temporary pseudocode")));
-            }
-            std::string wait_error;
-            if (!pseudocode_gui::wait_for_close(
-                    close_handle_, 15.0, wait_error)) {
-                throw std::runtime_error(wait_error);
-            }
-            const json restored = dispatch([](
-                    const std::shared_ptr<IdaFreePseudocodeCommentBackend>& self) {
-                std::string restore_error;
-                const bool ok = pseudocode_gui::restore_after_close(
-                    self->close_handle_, restore_error);
-                return json{{"ok", ok}, {"error", restore_error}};
-            });
-            if (!restored.value("ok", false)) {
-                throw std::runtime_error(restored.value(
-                    "error", std::string("Could not restore the previous IDA widget")));
-            }
-            close_handle_.reset();
-        }
         trace("item cleanup complete");
     }
 
@@ -797,7 +666,7 @@ public:
         trace("pseudocode open request");
         if (!open_generated_viewer(
                 function_address,
-                pseudocode_gui::OpenMode::temporary,
+                pseudocode_gui::OpenMode::interactive,
                 error)) {
             if (error.empty()) error = "Pseudocode generation failed";
             return false;
@@ -913,81 +782,29 @@ public:
         return true;
     }
 
-    bool reopen_pseudocode(
+    bool regenerate_pseudocode(
             ea_t function_address,
             rename_tool::PseudocodeDocument& document,
             std::string& error) override {
-        trace("batch verification pseudocode open request",
+        // Re-decompile in place: hx:GenPseudo inside the viewer that shows the
+        // function, or a jump that decompiles it into an open viewer.
+        trace("batch verification regeneration request",
               utils::hex_str(function_address));
         std::string generation_error;
         if (!open_generated_viewer(
                 function_address,
-                pseudocode_gui::OpenMode::temporary,
+                pseudocode_gui::OpenMode::regenerate,
                 generation_error)) {
-            error = "Could not prepare pseudocode for persistence verification: "
-                + (generation_error.empty()
-                    ? std::string("unknown error")
-                    : generation_error);
-            trace("batch verification preparation failed", error);
-            return false;
-        }
-        function_address_ = function_address;
-
-        trace("stable IDA view activation request");
-        const json stabilized = dispatch([function_address](
-                const std::shared_ptr<IdaFreePseudocodeCommentBackend>&) {
-            std::string stable_error;
-            const bool stable = pseudocode_gui::activate_stable_idaview(
-                function_address, stable_error);
-            return json{{"ok", stable}, {"error", stable_error}};
-        });
-        if (!stabilized.value("ok", false)) {
-            error = stabilized.value(
-                "error", std::string("Could not activate a stable IDA view"));
-            trace("stable IDA view activation failed", error);
-            return false;
-        }
-        trace("stable IDA view activation complete");
-
-        trace("pseudocode close request");
-        const json close_started = dispatch([](
-                const std::shared_ptr<IdaFreePseudocodeCommentBackend>& self) {
-            std::string close_error;
-            const bool closing = pseudocode_gui::close_for_reopen(
-                self->snapshot_, self->close_handle_, close_error);
-            return json{{"ok", closing}, {"error", close_error}};
-        });
-        if (!close_started.value("ok", false)) {
-            error = close_started.value(
-                "error", std::string("Could not close pseudocode safely"));
-            trace("pseudocode close failed", error);
-            return false;
-        }
-        trace("pseudocode close submitted");
-
-        trace("pseudocode teardown wait request");
-        if (!pseudocode_gui::wait_for_close(close_handle_, 15.0, error)) {
-            trace("pseudocode teardown wait failed", error);
-            return false;
-        }
-        close_handle_.reset();
-        trace("pseudocode teardown quiescent");
-
-        trace("pseudocode reopen request");
-        generation_error.clear();
-        if (!open_generated_viewer(
-                function_address,
-                pseudocode_gui::OpenMode::force_generate,
-                generation_error)) {
-            error = "Could not reopen pseudocode: " +
+            error = "Could not regenerate pseudocode: " +
                 (generation_error.empty()
                     ? std::string("unknown error")
                     : generation_error);
-            trace("pseudocode reopen failed", error);
+            trace("batch verification regeneration failed", error);
             return false;
         }
+        function_address_ = function_address;
         document = snapshot_.document;
-        trace("pseudocode reopen complete",
+        trace("batch verification regeneration complete",
               std::to_string(document.lines.size()) + " lines");
         return true;
     }
@@ -1067,7 +884,6 @@ private:
     std::string input_addr_;
     std::string kind_;
     std::string comment_;
-    pseudocode_gui::WidgetCloseHandle close_handle_;
     pseudocode_gui::Snapshot snapshot_;
 };
 
@@ -1186,8 +1002,9 @@ void register_decompiler_tools(McpProtocol& mcp) {
 
     mcp.register_tool(
         {"decompile",
-         "Generate and read function pseudocode in IDA Free through the hx:GenPseudo GUI action "
-         "and ordinary custom-viewer APIs. A tiny wrapper may return its callee listing "
+         "Read function pseudocode in IDA Free through ordinary custom-viewer APIs. An open "
+         "pseudocode viewer is navigated to the function (viewers are never closed); hx:GenPseudo "
+         "creates one only when none is open. A tiny wrapper may return its callee listing "
          "(displayed=callee) or the wrapper under a Hex-Rays prototype alias "
          "(displayed=wrapper). Failures include a distinct code plus widget titles and listing lines.",
          SchemaBuilder()
@@ -1213,7 +1030,7 @@ void register_decompiler_tools(McpProtocol& mcp) {
          "// comments) or hx:EditBlockCmt (block comments printed before a line). "
          "Uses one-based visible lines from decompile/pseudocode_area, answers the "
          "comment prompt through the UI notification hook, and verifies the text after "
-         "one lifecycle-safe close/reopen per affected function. Distinct from "
+         "re-decompiling each affected function in place. Distinct from "
          "set_comments, which only writes ordinary disassembly comments.",
          pseudocode_comment::input_schema()},
         tool_pseudocode_comment

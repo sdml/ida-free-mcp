@@ -20,14 +20,14 @@ class FakeBackend final : public pseudocode_comment::Backend {
 public:
     PseudocodeDocument before;
     PseudocodeDocument after;
-    PseudocodeDocument reopened;
+    PseudocodeDocument regenerated;
     bool function_found = true;
     bool open_ok = true;
     bool submit_ok = true;
     bool prompt_seen = true;
     bool refresh_ok = true;
-    bool reopen_ok = true;
-    bool reopen_uses_after = true;
+    bool regenerate_ok = true;
+    bool regenerate_uses_after = true;
     pseudocode_comment::Kind submitted_kind =
         pseudocode_comment::Kind::line;
     size_t submitted_line = 0;
@@ -87,14 +87,14 @@ public:
         return true;
     }
 
-    bool reopen_pseudocode(ea_t, PseudocodeDocument& output,
+    bool regenerate_pseudocode(ea_t, PseudocodeDocument& output,
                            std::string& error) override {
-        transitions.push_back("reopen");
-        if (!reopen_ok) {
-            error = "Could not reopen pseudocode";
+        transitions.push_back("regenerate");
+        if (!regenerate_ok) {
+            error = "Could not regenerate pseudocode";
             return false;
         }
-        output = reopen_uses_after ? after : reopened;
+        output = regenerate_uses_after ? after : regenerated;
         return true;
     }
 };
@@ -199,7 +199,7 @@ TEST_CASE("line comment uses one-based line and returns refreshed text") {
     CHECK(backend.submitted_column == 0);
     CHECK(backend.submitted_comment == "decrypts the key");
     CHECK(backend.transitions
-          == std::vector<std::string>({"find", "open", "submit", "refresh", "reopen"}));
+          == std::vector<std::string>({"find", "open", "submit", "refresh", "regenerate"}));
 }
 
 TEST_CASE("block comments invoke hx:EditBlockCmt semantics through the backend") {
@@ -244,7 +244,7 @@ TEST_CASE("already present comments skip the GUI action") {
     CHECK(result["verified"] == true);
     CHECK(result["persisted"] == true);
     CHECK(backend.transitions
-          == std::vector<std::string>({"find", "open", "reopen"}));
+          == std::vector<std::string>({"find", "open", "regenerate"}));
 }
 
 TEST_CASE("empty comment clears a visible line comment") {
@@ -268,7 +268,7 @@ TEST_CASE("empty comment clears a visible line comment") {
     CHECK(backend.submitted_comment == "");
 }
 
-TEST_CASE("deferred persistence closes and reopens once after item verification") {
+TEST_CASE("deferred persistence regenerates once after item verification") {
     FakeBackend backend;
     backend.before = document({
         "  int first;",
@@ -300,9 +300,9 @@ TEST_CASE("deferred persistence closes and reopens once after item verification"
     CHECK(results[0]["persisted"] == true);
     CHECK(results[1]["persisted"] == true);
     CHECK_FALSE(results[0].contains("_persistence_pending"));
-    const int reopen_count = static_cast<int>(
-        std::count(backend.transitions.begin(), backend.transitions.end(), "reopen"));
-    CHECK(reopen_count == 1);
+    const int regenerate_count = static_cast<int>(
+        std::count(backend.transitions.begin(), backend.transitions.end(), "regenerate"));
+    CHECK(regenerate_count == 1);
 }
 
 TEST_CASE("invalid locations and unsupported fields fail before GUI submission") {
@@ -401,11 +401,11 @@ TEST_CASE("action and refresh failures are explicit") {
               != std::string::npos);
     }
 
-    SUBCASE("persistence reopen failed") {
+    SUBCASE("persistence regeneration failed") {
         FakeBackend backend;
         backend.before = document({"  return 1;"});
         backend.after = document({"  return 1; // hello"});
-        backend.reopen_ok = false;
+        backend.regenerate_ok = false;
         const json result = pseudocode_comment::apply(
             comment_item("hello", 1), backend);
         CHECK(result["ok"] == false);

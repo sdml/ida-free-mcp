@@ -38,7 +38,7 @@ public:
     virtual bool refresh_pseudocode(
         rename_tool::PseudocodeDocument& document,
         std::string& error) = 0;
-    virtual bool reopen_pseudocode(
+    virtual bool regenerate_pseudocode(
         ea_t function_address,
         rename_tool::PseudocodeDocument& document,
         std::string& error) = 0;
@@ -54,11 +54,11 @@ bool comment_visible(const rename_tool::PseudocodeDocument& document,
 /// Apply one pseudocode comment request through an injectable IDA Free GUI
 /// backend. Line and column inputs are one-based. Empty comment text clears
 /// the comment at that location. When defer_persistence is true, post-submit
-/// verification still occurs but close/reopen persistence verification is
-/// left to finalize_persistence().
+/// verification still occurs but persistence verification (re-decompiling
+/// the function) is left to finalize_persistence().
 json apply(const json& item, Backend& backend, bool defer_persistence = false);
 
-/// Close/reopen once per function and finalize every successful deferred
+/// Re-decompile once per function and finalize every successful deferred
 /// result for that function. Internal pending markers are removed.
 void finalize_persistence(json& results, Backend& backend);
 

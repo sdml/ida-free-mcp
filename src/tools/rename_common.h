@@ -62,7 +62,7 @@ public:
         const std::string& name) = 0;
     virtual bool wait_for_refresh(PseudocodeDocument& document,
                                   std::string& error) = 0;
-    virtual bool reopen_pseudocode(ea_t function_address,
+    virtual bool regenerate_pseudocode(ea_t function_address,
                                    PseudocodeDocument& document,
                                    std::string& error) = 0;
 };
@@ -103,13 +103,13 @@ bool contains_identifier(const PseudocodeDocument& document,
 
 /// Rename one pseudocode local through an injectable IDA Free GUI backend.
 /// When defer_persistence is true, post-submit verification still occurs but
-/// close/reopen persistence verification is left to
+/// persistence verification (re-decompiling the function) is left to
 /// finalize_local_persistence().
 json rename_local_variable(const json& item,
                            PseudocodeLocalBackend& backend,
                            bool defer_persistence = false);
 
-/// Close/reopen once per function and finalize every successful deferred
+/// Re-decompile once per function and finalize every successful deferred
 /// local result for that function. Internal pending markers are removed.
 void finalize_local_persistence(json& local_results,
                                 PseudocodeLocalBackend& backend);
