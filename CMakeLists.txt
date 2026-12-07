@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.16)
 # VERSION is the semantic plugin version (MAJOR.MINOR.PATCH). Bump it only
 # immediately before push/release. VERSION_SUFFIX holds optional lowercase
 # letters shown in IDA/MCP identity strings so a local rebuild can be verified
-# without changing the real version (`1.0.5a`). Clear the suffix before push.
+# without changing the real version (`1.1.4a`). Clear the suffix before push.
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" IDA_MCP_VERSION LIMIT_COUNT 1)
 string(STRIP "${IDA_MCP_VERSION}" IDA_MCP_VERSION)
 if(NOT IDA_MCP_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")

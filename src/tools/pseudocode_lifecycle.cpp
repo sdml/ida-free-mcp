@@ -12,7 +12,8 @@ bool existed_before(const std::vector<ViewerToken>& before,
 
 Selection select_generated(const std::vector<ViewerToken>& before,
                            const std::vector<Candidate>& after,
-                           ViewerToken current) {
+                           ViewerToken current,
+                           bool allow_user_owned) {
     const auto select = [&](bool temporary, bool prefer_current) -> Selection {
         for (const Candidate& candidate : after) {
             if (!candidate.displays_requested_function) continue;
@@ -29,8 +30,10 @@ Selection select_generated(const std::vector<ViewerToken>& before,
 
     Selection result = select(true, true);
     if (!result) result = select(true, false);
-    if (!result) result = select(false, true);
-    if (!result) result = select(false, false);
+    if (!result && allow_user_owned) {
+        result = select(false, true);
+        if (!result) result = select(false, false);
+    }
     return result;
 }
 

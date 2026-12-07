@@ -215,12 +215,10 @@ FunctionHeader parse_first_header(const rename_tool::PseudocodeDocument& documen
             }
             continue;
         }
-        if (line[0] == '{') break;
-
-        header.name = parse_prototype_name(line);
-        break;
+        if (line[0] != '{') header.name = parse_prototype_name(line);
+        return header;
     }
-    return header;
+    return {};
 }
 
 bool listing_displays_function(
@@ -249,7 +247,7 @@ ListingClassification classify_listing(
             return result;
         }
     }
-    if (callees.size() == 1) {
+    if (result.header.start_ea == BADADDR && callees.size() == 1) {
         const std::string wrapper_callee = simple_wrapper_callee_name(document);
         FunctionHeader listed_callee;
         listed_callee.name = wrapper_callee;

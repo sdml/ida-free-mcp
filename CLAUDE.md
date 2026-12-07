@@ -20,7 +20,7 @@ cd build/tests && ctest --output-on-failure
 
 # Build plugin (requires IDA SDK path)
 git submodule update --init idasdk
-cmake -S . -B build/plugin -DBUILD_PLUGIN=ON -DBUILD_TESTS=OFF -DIDASDK=$PWD/idasdk/src
+cmake -S . -B build/plugin -DBUILD_PLUGIN=ON -DBUILD_TESTS=OFF -DIDASDK=$PWD/idasdk/src   # absolute path: a relative one breaks CMake re-configure
 cmake --build build/plugin -j$(nproc)
 
 # Install plugin to IDA

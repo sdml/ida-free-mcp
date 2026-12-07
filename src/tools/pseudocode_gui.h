@@ -125,7 +125,8 @@ bool finish_open(ea_t function_address,
 /// MCP-worker orchestration: open (navigate), submit_generation (F5) in a
 /// later UI turn, wait for the idle barrier, then finish_open. If the widget
 /// is still not disassembly after open(), one extra activate+submit pair is
-/// attempted. `run_on_main` must execute the callback on IDA's main thread.
+/// attempted. After the barrier, the worker can retry until output arrives.
+/// `run_on_main` must execute the callback on IDA's main thread.
 using UiCallback = std::function<bool(std::string& error)>;
 using UiRunner = std::function<bool(const UiCallback& callback, std::string& error)>;
 

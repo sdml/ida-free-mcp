@@ -15,6 +15,7 @@
 #include <netnode.hpp>
 #include <moves.hpp>
 #include <bytes.hpp>
+#include <name.hpp>
 #include <xref.hpp>
 
 #include <algorithm>
@@ -386,18 +387,24 @@ void restore_previous_widget(const Snapshot& snapshot) {
     }
 }
 
-bool snapshot_matches_function(const Snapshot& snapshot, ea_t function_address) {
-    // Identity is the visible listing's function header (prototype name and/or
-    // Hex-Rays banner address). A callee name anywhere in the body, or
-    // get_screen_ea() after jumpto(), is not proof that this view displays
-    // the requested function.
-    std::string function_name;
+pseudocode_identity::FunctionHeader requested_header(ea_t function_address) {
+    pseudocode_identity::FunctionHeader header;
+    header.start_ea = function_address;
     qstring name;
     if (get_func_name(&name, function_address) > 0) {
-        function_name = name.c_str();
+        header.name = name.c_str();
     }
-    return pseudocode_identity::listing_displays_function(
-        snapshot.document, function_name, function_address);
+    if (get_short_name(&name, function_address) > 0) {
+        const std::string short_name = name.c_str();
+        header.short_name = utils::trim(short_name.substr(0, short_name.find('(')));
+    }
+    return header;
+}
+
+bool snapshot_matches_function(const Snapshot& snapshot, ea_t function_address) {
+    return pseudocode_identity::headers_match(
+        pseudocode_identity::parse_first_header(snapshot.document),
+        requested_header(function_address));
 }
 
 bool ensure_lifecycle_hook(std::string& error) {
@@ -458,16 +465,6 @@ bool current_widget_is_disassembly() {
 bool screen_is_requested_function(ea_t function_address) {
     func_t* function = get_func(get_screen_ea());
     return function != nullptr && function->start_ea == function_address;
-}
-
-pseudocode_identity::FunctionHeader requested_header(ea_t function_address) {
-    pseudocode_identity::FunctionHeader header;
-    header.start_ea = function_address;
-    qstring name;
-    if (get_func_name(&name, function_address) > 0) {
-        header.name = name.c_str();
-    }
-    return header;
 }
 
 std::vector<std::string> collect_widget_titles(const std::vector<TWidget*>& widgets) {
@@ -842,7 +839,6 @@ bool finish_open(ea_t function_address,
     struct ReadCandidate {
         TWidget* widget = nullptr;
         Snapshot listing;
-        bool readable = false;
         pseudocode_identity::ListingClassification classified;
     };
     std::vector<ReadCandidate> reads;
@@ -858,8 +854,7 @@ bool finish_open(ea_t function_address,
         ReadCandidate read;
         read.widget = widget;
         std::string read_error;
-        read.readable = read_widget(widget, read.listing, read_error);
-        if (read.readable) {
+        if (read_widget(widget, read.listing, read_error)) {
             read.classified = pseudocode_identity::classify_listing(
                 read.listing.document, requested, callees);
             if (preview_source.empty()) {
@@ -882,6 +877,34 @@ bool finish_open(ea_t function_address,
         reads.push_back(std::move(read));
     }
 
+    const bool allow_user_owned = policy == FinishPolicy::allow_callee;
+    auto select = [&](bool include_user_owned) {
+        const auto from_pool = [&](const std::vector<pseudocode_lifecycle::Candidate>& pool) {
+            return pseudocode_lifecycle::select_generated(
+                snapshot.generation.pre_generation_viewers, pool, current_token,
+                include_user_owned);
+        };
+        auto selection = from_pool(requested_candidates);
+        if (!selection && allow_user_owned) selection = from_pool(callee_candidates);
+        if (!selection) selection = from_pool(wrapper_candidates);
+        return selection;
+    };
+
+    // Let newly generated output arrive before considering pre-existing tabs.
+    // An unverified new viewer is only useful for cleanup.
+    auto selected = select(false);
+    if (!selected && retry_identity && snapshot.generation.action_accepted) {
+        return false;
+    }
+    if (!selected && snapshot.generation.action_accepted) {
+        const auto& before = snapshot.generation.pre_generation_viewers;
+        const bool has_new_viewer = std::any_of(after.begin(), after.end(),
+            [&](ViewerToken token) {
+                return !pseudocode_lifecycle::existed_before(before, token);
+            });
+        if (!has_new_viewer) selected = select(true);
+    }
+
     snapshot.generation.widget_titles = collect_widget_titles(after_widgets);
     if (preview_source.empty()) {
         snapshot.generation.listing_preview = collect_listing_preview(
@@ -891,48 +914,6 @@ bool finish_open(ea_t function_address,
         snapshot.generation.listing_preview = std::move(preview_source);
     }
 
-    auto select = [&](const std::vector<pseudocode_lifecycle::Candidate>& pool)
-            -> pseudocode_lifecycle::Selection {
-        return pseudocode_lifecycle::select_generated(
-            snapshot.generation.pre_generation_viewers, pool, current_token);
-    };
-
-    pseudocode_lifecycle::Selection selected = select(requested_candidates);
-    bool displayed_callee = false;
-    bool displayed_wrapper = false;
-    if (!selected && policy == FinishPolicy::allow_callee) {
-        selected = select(callee_candidates);
-        displayed_callee = static_cast<bool>(selected);
-    }
-    if (!selected) {
-        selected = select(wrapper_candidates);
-        displayed_wrapper = static_cast<bool>(selected);
-    }
-    if (!selected && snapshot.generation.action_accepted
-        && policy == FinishPolicy::allow_callee && retry_identity) {
-        return false;
-    }
-    if (!selected && snapshot.generation.action_accepted
-        && policy == FinishPolicy::exact_function) {
-        const ViewerToken created = pseudocode_lifecycle::select_created_for_cleanup(
-            snapshot.generation.pre_generation_viewers, after, current_token);
-        if (created != 0) {
-            selected = {
-                created,
-                pseudocode_lifecycle::Ownership::mcp_temporary,
-            };
-            for (const ReadCandidate& read : reads) {
-                if (viewer_token(read.widget) != created) continue;
-                displayed_callee = read.classified.kind ==
-                    pseudocode_identity::ListingKind::callee;
-                displayed_wrapper = read.classified.kind ==
-                    pseudocode_identity::ListingKind::wrapper;
-                break;
-            }
-        }
-    }
-
-    const bool allow_user_owned = policy == FinishPolicy::allow_callee;
     if (selected
         && selected.ownership !=
             pseudocode_lifecycle::Ownership::mcp_temporary
@@ -996,11 +977,15 @@ bool finish_open(ea_t function_address,
     snapshot.widget_name = widget_title(selected_widget);
     snapshot.ownership = selected.ownership;
     snapshot.function_address = function_address;
-    snapshot.generation.displayed_callee = displayed_callee;
-    snapshot.generation.displayed_wrapper = displayed_wrapper;
 
     for (ReadCandidate& read : reads) {
         if (read.widget != selected_widget) continue;
+        const bool displayed_callee = read.classified.kind ==
+            pseudocode_identity::ListingKind::callee;
+        const bool displayed_wrapper = read.classified.kind ==
+            pseudocode_identity::ListingKind::wrapper;
+        snapshot.generation.displayed_callee = displayed_callee;
+        snapshot.generation.displayed_wrapper = displayed_wrapper;
         snapshot.generation.displayed_function_name =
             read.classified.header.name;
         snapshot.generation.displayed_function_address =
@@ -1017,23 +1002,16 @@ bool finish_open(ea_t function_address,
                 requested.name.empty() ? "<unnamed>" : requested.name.c_str(),
                 utils::hex_str(function_address).c_str());
         }
-        if (read.readable) {
-            replace_listing(snapshot, std::move(read.listing));
-            finish_generation_request(snapshot);
-            return true;
-        }
-        break;
+        replace_listing(snapshot, std::move(read.listing));
+        finish_generation_request(snapshot);
+        return true;
     }
 
-    Snapshot listing;
-    if (!read_widget(selected_widget, listing, error)) {
-        error = "Pseudocode generation failed: " + error;
-        finish_generation_request(snapshot);
-        return false;
-    }
-    replace_listing(snapshot, std::move(listing));
+    record_generation_failure(snapshot, error,
+        pseudocode_identity::kCodeIdentityMismatch, function_address,
+        "selected viewer has no verified listing");
     finish_generation_request(snapshot);
-    return true;
+    return false;
 }
 
 bool open_generated(ea_t function_address,
@@ -1079,7 +1057,7 @@ bool open_generated(ea_t function_address,
     // decompiler can still be working, so wait on the MCP worker between reads.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
     while (true) {
-        const bool retry_identity = policy == FinishPolicy::allow_callee
+        const bool retry_identity = snapshot.generation.pending
             && std::chrono::steady_clock::now() < deadline;
         const bool opened = run_on_main(
             [function_address, &snapshot, policy, retry_identity](std::string& inner) {

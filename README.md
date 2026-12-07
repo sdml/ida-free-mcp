@@ -46,7 +46,7 @@ Multiple IDA sessions can run MCP simultaneously — the port auto-increments if
 
 - **CMake** 3.16+ and a **C++17** compiler (GCC, Clang, or MSVC)
 - **IDA SDK** (for building the plugin; not needed for tests)
-- **IDA Free 9.3**. Windows x64 is live-validated; CI also build-checks Linux and macOS.
+- **IDA Free 9.4**. Windows x64 is live-validated; CI also build-checks Linux and macOS.
 - **Ninja Multi-Config** for the `build.bat` quick start (CMake 3.17+ and `ninja` on `PATH`). Manual CMake builds may use another generator.
 
 ## Building
@@ -86,7 +86,7 @@ The local Windows artifact is `build/windows-x64/plugin/Release/ida_mcp.dll`. Co
 
 ### Versioning
 
-`VERSION` is the semantic `MAJOR.MINOR.PATCH` number. Bump it only immediately before push or release. While a feature or fix is in progress, put lowercase letters in `VERSION_SUFFIX` (`a`, `b`, `aa`, …) so IDA's load message, the Plugins menu, MCP `initialize` `serverInfo.version`, and `~/.ida-mcp/instances/<pid>.json` show `1.0.5a` without changing the real version. Increment the suffix on each local plugin rebuild you need to distinguish; clear `VERSION_SUFFIX` when you bump `VERSION` for push. The release workflow requires an empty suffix, matches the tag to `VERSION`, and publishes versioned artifact filenames.
+`VERSION` is the semantic `MAJOR.MINOR.PATCH` number. Bump it only immediately before push or release. While a feature or fix is in progress, put lowercase letters in `VERSION_SUFFIX` (`a`, `b`, `aa`, …) so IDA's load message, the Plugins menu, MCP `initialize` `serverInfo.version`, and `~/.ida-mcp/instances/<pid>.json` show `1.1.4a` without changing the real version. Increment the suffix on each local plugin rebuild you need to distinguish; clear `VERSION_SUFFIX` when you bump `VERSION` for push. The release workflow requires an empty suffix, matches the tag to `VERSION`, and publishes versioned artifact filenames.
 
 Pre-built binaries are available on the [releases page](https://github.com/0xshlomil/ida-free-mcp/releases).
 
@@ -227,7 +227,7 @@ One batch uses a single GUI backend and processes local items sequentially. Ever
 
 Pseudocode widget closure is deferred inside IDA even after `close_widget()` returns. Before closing, the plugin explicitly activates an existing IDA disassembly widget, forces address navigation with `UIJMP_IDAVIEW`, and verifies in the following UI request that pseudocode is no longer current. It then waits for the matching `ui_widget_invisible` notification and for a queued idle-loop barrier before navigating or invoking `hx:GenPseudo` again. The shared pseudocode GUI gate remains held for this entire quiescence period. This prevents a global jump from being routed through Hex-Rays' stale current-view context while that context is being destroyed.
 
-This backend depends on the interactive pseudocode, Rename, and comment actions bundled with IDA Free 9.3. It intentionally does not expose SDK-only decompiler user-comment tables, local-variable tables, locators, type editing, or other programmatic decompiler facilities. GUI operations are sequential and a local batch is not atomic. A timeout can bound the MCP response and safely cancel queued work, but it cannot interrupt an IDA callback that has already started; if IDA itself is stuck inside that callback, the application may still require manual recovery.
+This backend depends on the interactive pseudocode, Rename, and comment actions bundled with IDA Free 9.4. It intentionally does not expose SDK-only decompiler user-comment tables, local-variable tables, locators, type editing, or other programmatic decompiler facilities. GUI operations are sequential and a local batch is not atomic. A timeout can bound the MCP response and safely cancel queued work, but it cannot interrupt an IDA callback that has already started; if IDA itself is stuck inside that callback, the application may still require manual recovery.
 
 ### Expanding and collapsing pseudocode
 

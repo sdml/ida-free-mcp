@@ -29,10 +29,12 @@ bool existed_before(const std::vector<ViewerToken>& before,
 
 /// Choose the exact requested-function viewer after hx:GenPseudo. Newly
 /// created viewers are preferred over pre-existing viewers, and the current
-/// viewer is preferred within the same ownership class.
+/// viewer is preferred within the same ownership class. A caller waiting for
+/// a new viewer can exclude pre-existing viewers.
 Selection select_generated(const std::vector<ViewerToken>& before,
                            const std::vector<Candidate>& after,
-                           ViewerToken current);
+                           ViewerToken current,
+                           bool allow_user_owned = true);
 
 /// Identify a viewer that appeared during a failed/partial generation so it
 /// can still be cleaned up. Ambiguous sets are deliberately left untouched.

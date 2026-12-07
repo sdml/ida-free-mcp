@@ -10,22 +10,27 @@ namespace pseudocode_identity {
 struct FunctionHeader {
     std::string name;
     ea_t start_ea = BADADDR;
+    std::string short_name;
 };
 
 inline bool headers_match(const FunctionHeader& listed,
                           const FunctionHeader& expected) {
-    if (expected.start_ea != BADADDR && listed.start_ea == expected.start_ea) {
-        return true;
+    if (listed.start_ea != BADADDR && expected.start_ea != BADADDR) {
+        return listed.start_ea == expected.start_ea;
     }
-    if (listed.name.empty() || expected.name.empty()) return false;
-    if (listed.name == expected.name) return true;
-    if (expected.name.front() == '_'
-        && expected.name.compare(1, std::string::npos, listed.name) == 0) {
-        return true;
-    }
-    const auto scope = expected.name.rfind("::");
-    return scope != std::string::npos
-        && listed.name == expected.name.substr(scope + 2);
+    if (listed.name.empty()) return false;
+
+    const auto matches_name = [&](const std::string& name) {
+        if (name.empty()) return false;
+        if (listed.name == name) return true;
+        if (name.front() == '_' && name.compare(1, std::string::npos, listed.name) == 0) {
+            return true;
+        }
+        const auto scope = name.rfind("::");
+        return scope != std::string::npos
+            && name.compare(scope + 2, std::string::npos, listed.name) == 0;
+    };
+    return matches_name(expected.name) || matches_name(expected.short_name);
 }
 
 /// Distinct decompile/open failure codes. Messages must include the code,

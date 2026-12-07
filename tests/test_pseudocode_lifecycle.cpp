@@ -40,6 +40,18 @@ TEST_CASE("new exact viewer wins over a matching user viewer") {
     CHECK(selected.ownership == Ownership::mcp_temporary);
 }
 
+TEST_CASE("polling waits for a classified new viewer even when a user tab matches") {
+    const std::vector<ViewerToken> before{0x10};
+    CHECK_FALSE(select_generated(before, {{0x10, true}}, 0x10, false));
+    CHECK_FALSE(select_generated(before, {{0x10, true}, {0x20, false}}, 0x20, false));
+
+    const auto selected = select_generated(
+        before, {{0x10, true}, {0x20, true}}, 0x10, false);
+    REQUIRE(selected);
+    CHECK(selected.token == 0x20);
+    CHECK(selected.ownership == Ownership::mcp_temporary);
+}
+
 TEST_CASE("failed generation still identifies its new current viewer") {
     CHECK(select_created_for_cleanup(
         {0x10}, {0x10, 0x20}, 0x20) == 0x20);

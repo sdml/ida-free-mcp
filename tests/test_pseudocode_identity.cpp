@@ -102,6 +102,31 @@ TEST_CASE("prototype names can omit the Mach-O leading underscore") {
     CHECK_FALSE(pseudocode_identity::listing_displays_function(main, "_domain", 0x1000));
 }
 
+TEST_CASE("a demangled short name identifies a bannerless C++ listing") {
+    const pseudocode_identity::FunctionHeader requested{
+        "_ZN3Foo3barEi", 0x1000, "Foo::bar"
+    };
+    const auto demangled = listing({"int Foo::bar(int value)", "{", "}"});
+    const auto unqualified = listing({"int bar(int value)", "{", "}"});
+    const auto wrong_address = listing({
+        "//----- (00002000) -----", "int Foo::bar(int value)", "{", "}"
+    });
+
+    using pseudocode_identity::ListingKind;
+    CHECK(pseudocode_identity::classify_listing(demangled, requested, {}).kind ==
+          ListingKind::requested);
+    CHECK(pseudocode_identity::classify_listing(unqualified, requested, {}).kind ==
+          ListingKind::requested);
+    CHECK(pseudocode_identity::classify_listing(wrong_address, requested, {}).kind ==
+          ListingKind::none);
+}
+
+TEST_CASE("a banner alone is not populated pseudocode") {
+    const auto header_only = listing({"//----- (00001000) -----", ""});
+    CHECK_FALSE(pseudocode_identity::listing_displays_function(
+        header_only, "main", 0x1000));
+}
+
 TEST_CASE("usercall decorations and C++ nested names still match the header") {
     const auto usercall = listing({
         "//----- (00000000000678D0) ----------------------------------------------------",
